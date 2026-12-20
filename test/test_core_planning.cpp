@@ -103,6 +103,23 @@ TEST_F(CorePlanning, SingleObstacleInflatesAndBothPlannersDetour)
   EXPECT_GT(map->getSignedDistance(goal), 0);
 }
 
+TEST_F(CorePlanning, RejectedSplineFallsBackAndDoesNotReplaceAcceptedTrajectory)
+{
+  PlannerManager planner(map);
+  ASSERT_TRUE(planner.reboundReplan(start, goal));
+  const auto initial_id = planner.localTrajectory().id;
+  int candidates = 0;
+  ASSERT_TRUE(planner.reboundReplan(start, goal, [&](const UniformBspline &) {
+    return ++candidates == 2;
+  }));
+  EXPECT_EQ(candidates, 2);
+  EXPECT_EQ(planner.localTrajectory().id, initial_id + 1);
+
+  EXPECT_FALSE(planner.reboundReplan(start, goal, [](const UniformBspline &) { return false; }));
+  EXPECT_EQ(planner.localTrajectory().id, initial_id + 1);
+  expectFreePath(planner.sampleLocalPath(0.02));
+}
+
 TEST_F(CorePlanning, TraversabilityCostBendsFreePathAwayFromTerrain)
 {
   const Vec3 offset(0.0, 0.05, 0.0);

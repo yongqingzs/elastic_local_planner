@@ -89,6 +89,7 @@ class TestPlannerNode(unittest.TestCase):
         self.sequence = 0
         self.health_mode = 1
         self.allow_motion = True
+        self.forward_velocity = 0.0
         self.paths = deque(maxlen=32)
         self.goals = deque(maxlen=32)
         self.body_goals = deque(maxlen=32)
@@ -117,6 +118,7 @@ class TestPlannerNode(unittest.TestCase):
         odom.pose.pose.position.y = 4.0 if at_goal else 0.0
         odom.pose.pose.orientation.z = math.sqrt(0.5)
         odom.pose.pose.orientation.w = math.sqrt(0.5)
+        odom.twist.twist.linear.x = self.forward_velocity
         self.odom.publish(odom)
         if points is None:
             return
@@ -214,6 +216,29 @@ class TestPlannerNode(unittest.TestCase):
                                          abs(path.poses[-1].pose.position.y) > 0.235)
         self.assertAlmostEqual(offset_path.poses[-1].pose.position.x, 3.0, places=4)
         self.assert_footprint_clear(offset_path, 3.0)
+
+        # The intermediate target's inflated cell is free, but the nose clips
+        # the box on the straight approach. Continue at the same lookahead.
+        box = [(3.45 + 0.1 * ix, -0.35 + 0.1 * iy, 0.0, 0.05)
+               for ix in range(8) for iy in range(8)]
+        around_box = self.wait_for_path(box, route, lambda path: moving(path) and
+                                        abs(path.poses[-1].pose.position.y) > 0.35)
+        self.assertAlmostEqual(around_box.poses[-1].pose.position.x, 3.0, places=4)
+
+        # A nearly lateral path can clear the voxel at its tangent while the
+        # robot's current rear corner overlaps it.
+        side_route = self.make_path([(10.0, 0.0), (14.5, -4.0)])
+        rear_corner = [(-0.53, -0.20, 0.0, 0.05)]
+        self.wait_for_path(rear_corner, side_route, stopped, min_delay=0.25)
+
+        # A clear forward path cannot immediately undo motion toward a rear obstacle.
+        rear_obstacle = [(-0.7, 0.0, 0.0, 0.05)]
+        self.wait_for_path(rear_obstacle, route, moving)
+        self.forward_velocity = -1.2
+        self.wait_for_path(rear_obstacle, route, stopped, min_delay=0.25)
+        self.forward_velocity = 0.0
+        self.wait_for_path(rear_obstacle, route, moving)
+
         terminal_route = self.make_path([(10.0, 0.0), (10.0, 3.0)])
         # The obstacle clears inflation at the goal but intersects the front of the vehicle.
         self.wait_for_path([(3.48, 0.0, 0.0, 0.05)], terminal_route, stopped, min_delay=0.25)

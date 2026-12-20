@@ -124,7 +124,12 @@ bool PlannerManager::planGlobalTraj(const Vec3 &start, const Vec3 &start_velocit
 
 bool PlannerManager::reboundReplan(const Vec3 &start, const Vec3 &goal)
 {
-  return reboundReplan(start, Vec3::Zero(), Vec3::Zero(), goal, Vec3::Zero());
+  return reboundReplan(start, goal, {});
+}
+
+bool PlannerManager::reboundReplan(const Vec3 &start, const Vec3 &goal, const TrajectoryCheck &check)
+{
+  return replan(start, Vec3::Zero(), Vec3::Zero(), goal, Vec3::Zero(), Vec3::Zero(), nullptr, check);
 }
 
 bool PlannerManager::reboundReplan(const Vec3 &start_position, const Vec3 &start_velocity,
@@ -149,7 +154,7 @@ bool PlannerManager::reboundReplanFromGlobal()
 bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_velocity,
                             const Vec3 &start_acceleration, const Vec3 &goal_position,
                             const Vec3 &goal_velocity, const Vec3 &goal_acceleration,
-                            const GlobalTrajData *seed)
+                            const GlobalTrajData *seed, const TrajectoryCheck &check)
 {
   const Boundary start{start_position, start_velocity, start_acceleration};
   const Boundary goal{goal_position, goal_velocity, goal_acceleration};
@@ -169,9 +174,12 @@ bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_veloci
       if (!std::isfinite(interval) || !BsplineOptimizer::isCollisionFree(points, *map_))
         return false;
 
-      const double scale = dynamicTimeScale(UniformBspline(points, degree, interval), parameters_);
+      const UniformBspline spline(points, degree, interval);
+      const double scale = dynamicTimeScale(spline, parameters_);
       if (scale <= 1.0 + 1e-8)
       {
+        if (check && !check(spline))
+          return false;
         setLocalTrajectory(points, interval);
         return true;
       }
@@ -202,7 +210,10 @@ bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_veloci
   const double distance = (goal.position - start.position).norm();
   if (distance <= 1e-9 && start.velocity.isZero() &&
       start.acceleration.isZero() && goal.velocity.isZero() && goal.acceleration.isZero())
-    return planEmergencyStop(start.position);
+  {
+    const Eigen::MatrixXd points = start.position.replicate(1, 6);
+    return accept(points, 1.0);
+  }
 
   const auto segmentCount = [&](double length) {
     return static_cast<int>(std::clamp(std::ceil(length / parameters_.control_point_spacing),

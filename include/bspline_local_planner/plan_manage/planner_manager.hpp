@@ -2,6 +2,8 @@
 // Adapted for standalone use from the upstream ROS 1 planner.
 #pragma once
 
+#include <functional>
+
 #include "bspline_local_planner/bspline_opt/bspline_optimizer.h"
 #include "bspline_local_planner/plan_manage/plan_container.hpp"
 
@@ -11,6 +13,8 @@ namespace bspline_local_planner
 class PlannerManager
 {
 public:
+  using TrajectoryCheck = std::function<bool(const UniformBspline &)>;
+
   explicit PlannerManager(LocalGridMap::Ptr map = std::make_shared<LocalGridMap>(),
                           const PlanParameters &parameters = {});
 
@@ -21,6 +25,9 @@ public:
 
   // Failure leaves the most recent accepted trajectory available to the caller.
   bool reboundReplan(const Eigen::Vector3d &start, const Eigen::Vector3d &goal);
+  // Apply the caller's check to every candidate before accepting it.
+  bool reboundReplan(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
+                     const TrajectoryCheck &check);
   bool reboundReplan(const Eigen::Vector3d &start, const Eigen::Vector3d &start_velocity,
                      const Eigen::Vector3d &start_acceleration, const Eigen::Vector3d &goal,
                      const Eigen::Vector3d &goal_velocity);
@@ -48,7 +55,7 @@ private:
   bool replan(const Eigen::Vector3d &start, const Eigen::Vector3d &start_velocity,
               const Eigen::Vector3d &start_acceleration, const Eigen::Vector3d &goal,
               const Eigen::Vector3d &goal_velocity, const Eigen::Vector3d &goal_acceleration,
-              const GlobalTrajData *seed);
+              const GlobalTrajData *seed, const TrajectoryCheck &check = {});
   void setLocalTrajectory(const Eigen::MatrixXd &control_points, double interval);
 
   LocalGridMap::Ptr map_;

@@ -74,6 +74,8 @@ struct OdometrySample
   Eigen::Isometry3d world_from_body;
   std::string world_frame;
   std::string child_frame;
+  Vec3 linear_velocity;
+  Vec3 angular_velocity;
 };
 
 struct TerrainSample
@@ -133,7 +135,8 @@ public:
     goal_tolerance_ = positiveParameter("goal_tolerance", 0.2);
     path_spacing_ = positiveParameter("path_sample_spacing", 0.08);
     const double rate = positiveParameter("replan_rate_hz", 10.0);
-    const auto period = std::chrono::duration<double>(1.0 / rate);
+    replan_period_ = 1.0 / rate;
+    const auto period = std::chrono::duration<double>(replan_period_);
     if (period.count() < 1e-9 || period.count() > 3600.0)
       throw std::invalid_argument("replan_rate_hz is outside the timer range");
 
@@ -531,8 +534,10 @@ private:
     if (!odometry_.empty() && stamp <= odometry_.back().stamp)
       return;
 
-    odometry_.push_back({stamp, Clock::now(), *transform,
-                         world_frame, message.child_frame_id});
+    const auto &twist = message.twist.twist;
+    odometry_.push_back({stamp, Clock::now(), *transform, world_frame, message.child_frame_id,
+                         {twist.linear.x, twist.linear.y, twist.linear.z},
+                         {twist.angular.x, twist.angular.y, twist.angular.z}});
     while (odometry_.size() > 1 &&
            (odometry_.size() > 512 || (stamp - odometry_.front().stamp) * 1e-9 > odom_timeout_))
       odometry_.pop_front();
@@ -633,25 +638,6 @@ private:
   bool eventOwned() const
   {
     return !configured_ || event_path_.ownedBy(config_.task_id, config_.segment_id);
-  }
-
-  std::optional<Vec3> avoidanceTarget(const Vec3 &goal) const
-  {
-    // Search across the route at the original forward lookahead. Moving the
-    // endpoint closer along the route can leave the robot stalled at the obstacle.
-    const Vec3 lateral = Vec3(-goal.y(), goal.x(), 0.0).normalized();
-    const double resolution = map_->getResolution();
-    const double max_offset = std::sqrt(usable_radius_ * usable_radius_ - goal.squaredNorm());
-    for (double offset = resolution; offset < max_offset; offset += resolution)
-    {
-      for (const double side : {-1.0, 1.0})
-      {
-        const Vec3 candidate = goal + side * offset * lateral;
-        if (map_->getInflateOccupancy(candidate) == 0)
-          return candidate;
-      }
-    }
-    return std::nullopt;
   }
 
   void publishReplan(const std::string &reason)
@@ -763,6 +749,67 @@ private:
     {
       const Eigen::Vector2d center = start + (static_cast<double>(i) / steps) * delta;
       if (!map_->isFootprintFree(center, yaw, footprint_length_, footprint_width_))
+        return false;
+    }
+    return true;
+  }
+
+  bool isSampledPathFree(const Path &candidate) const
+  {
+    Eigen::Vector2d last = Eigen::Vector2d::Zero();
+    bool entering = true;
+    for (const auto &pose : candidate.poses)
+    {
+      const Vec3 point = positionOf(pose.pose.position);
+      if (!point.allFinite() || point.norm() >= usable_radius_)
+        return false;
+
+      // Downstream consumers join samples with straight segments.
+      const Eigen::Vector2d delta = point.head<2>() - last;
+      const auto &orientation = pose.pose.orientation;
+      const bool moving = delta.squaredNorm() > 1e-16;
+      const double yaw = moving ? std::atan2(delta.y(), delta.x()) :
+          2.0 * std::atan2(orientation.z, orientation.w);
+      if (!isFootprintSegmentFree(last, delta, yaw))
+        return false;
+      // The follower may translate, including in reverse, before it aligns with the path.
+      if (entering && moving)
+      {
+        if (!isFootprintSegmentFree(last, delta, 0.0))
+          return false;
+        entering = false;
+      }
+      last = point.head<2>();
+    }
+    return candidate.poses.size() > 1;
+  }
+
+  bool isCurrentMotionFree(const OdometrySample &odom,
+                           const Eigen::Isometry3d &planning_from_world) const
+  {
+    const Eigen::Matrix3d planning_from_body =
+        planning_from_world.linear() * odom.world_from_body.linear();
+    const Eigen::Vector2d velocity = (planning_from_body * odom.linear_velocity).head<2>();
+    const double yaw_rate = (planning_from_body * odom.angular_velocity).z();
+    // Allow for the next planning cycle and for a stop to take effect.
+    const double duration = 2.0 * replan_period_;
+    const double travel = velocity.norm() * duration;
+    const double turn = yaw_rate * duration;
+    if (!std::isfinite(travel) || travel >= usable_radius_ || !std::isfinite(turn) ||
+        std::abs(turn) > std::acos(-1.0))
+      return false;
+
+    const double corner_travel =
+        travel + 0.5 * std::hypot(footprint_length_, footprint_width_) * std::abs(turn);
+    const double step = std::min(map_->getResolution() * 0.5, 0.1);
+    const auto steps = static_cast<std::size_t>(std::max(1.0, std::ceil(corner_travel / step)));
+    for (std::size_t i = 0; i <= steps; ++i)
+    {
+      const double time = duration * static_cast<double>(i) / steps;
+      const double half_turn = yaw_rate * time * 0.5;
+      const double scale = std::abs(half_turn) < 1e-8 ? 1.0 : std::sin(half_turn) / half_turn;
+      const Eigen::Vector2d center = Eigen::Rotation2Dd(half_turn) * (time * scale * velocity);
+      if (!map_->isFootprintFree(center, 2.0 * half_turn, footprint_length_, footprint_width_))
         return false;
     }
     return true;
@@ -984,16 +1031,8 @@ private:
       }
     }
 
-    const bool avoid = !aligning_yaw && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID;
     const bool intermediate = !target->final_approach || distance > horizon_;
-    std::optional<Vec3> detour = goal;
-    if (avoid && intermediate && map_->getInflateOccupancy(goal) == 1)
-      detour = avoidanceTarget(goal);
-    auto world_header = header;
-    world_header.frame_id = odom.world_frame;
-    const Vec3 published_goal = detour.value_or(goal);
-    goal_pub_->publish(makePoint(world_header, world_from_planning * published_goal));
-    body_goal_pub_->publish(makePoint(header, published_goal));
+    Vec3 published_goal = goal;
 
     if (aligning_yaw)
     {
@@ -1009,37 +1048,42 @@ private:
     {
       output = followReference(header, reference, planning_from_world);
     }
-    else if (detour)
+    else if (map_->getInflateOccupancy(Vec3::Zero()) == 0 &&
+             isCurrentMotionFree(odom, planning_from_world))
     {
-      const Vec3 start = Vec3::Zero();
-      const auto sample = [&]() {
-        auto candidate = sampleBodyPath(planner_->localTrajectory().position,
-                                        Eigen::Isometry3d::Identity(), header, path_spacing_);
-        Eigen::Vector2d last = start.head<2>();
-        for (const auto &pose : candidate.poses)
-        {
-          const Vec3 point = positionOf(pose.pose.position);
-          if (!point.allFinite() || point.norm() >= usable_radius_)
-            return output;
-
-          // Downstream consumers join samples with straight segments.
-          const Eigen::Vector2d delta = point.head<2>() - last;
-          const auto &orientation = pose.pose.orientation;
-          const double yaw = candidate.poses.size() > 1 && delta.squaredNorm() > 1e-16 ?
-              std::atan2(delta.y(), delta.x()) :
-              2.0 * std::atan2(orientation.z, orientation.w);
-          if (!isFootprintSegmentFree(last, delta, yaw))
-            return output;
-          last = point.head<2>();
-        }
-        return candidate.poses.size() > 1 ? candidate : output;
+      const auto check = [&](const UniformBspline &spline) {
+        auto candidate = sampleBodyPath(spline, Eigen::Isometry3d::Identity(), header, path_spacing_);
+        if (!isSampledPathFree(candidate))
+          return false;
+        output = std::move(candidate);
+        return true;
       };
       // The follower uses path geometry and manages velocity itself. Pinning
       // the measured velocity here can keep steering in the previous direction
       // on each replan even when the next free path turns back toward the route.
-      if (planner_->reboundReplan(start, *detour))
-        output = sample();
+      const auto tryGoal = [&](const Vec3 &candidate) {
+        if (!planner_->reboundReplan(Vec3::Zero(), candidate, check))
+          return false;
+        published_goal = candidate;
+        return true;
+      };
+      if (!tryGoal(goal) && intermediate)
+      {
+        // Keep the original forward lookahead and try both sides of the route.
+        // A free target cell alone says nothing about the approaching footprint.
+        const Vec3 lateral = Vec3(-goal.y(), goal.x(), 0.0).normalized();
+        const double resolution = map_->getResolution();
+        const double max_offset = std::sqrt(usable_radius_ * usable_radius_ - goal.squaredNorm());
+        for (double offset = resolution; offset < max_offset; offset += resolution)
+          if (tryGoal(goal - offset * lateral) || tryGoal(goal + offset * lateral))
+            break;
+      }
     }
+
+    auto world_header = header;
+    world_header.frame_id = odom.world_frame;
+    goal_pub_->publish(makePoint(world_header, world_from_planning * published_goal));
+    body_goal_pub_->publish(makePoint(header, published_goal));
 
     const auto finished = Clock::now();
     const auto finished_stamp = now().nanoseconds();
@@ -1091,6 +1135,7 @@ private:
   std::string world_frame_, body_frame_;
   double terrain_timeout_, odom_timeout_, lease_timeout_, horizon_, goal_tolerance_, path_spacing_;
   double usable_radius_, footprint_length_, footprint_width_;
+  double replan_period_;
   TerrainFilter terrain_filter_;
   double traversability_cost_weight_;
   LocalGridMap::Ptr map_;
