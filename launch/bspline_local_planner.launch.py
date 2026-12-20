@@ -1,9 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
+from pathlib import Path
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
+
+
+def launch_nodes(context):
+    params = Path(LaunchConfiguration('params_file').perform(context))
+    if not params.is_absolute():
+        params = Path(get_package_share_directory('bspline_local_planner')) / 'config' / params
+    sim_time = {
+        'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
+    }
+    nodes = [Node(
+        package='bspline_local_planner', executable='bspline_local_planner_node',
+        name='bspline_local_planner_node', output='screen',
+        parameters=[str(params), sim_time],
+    )]
+    if IfCondition(LaunchConfiguration('with_follower')).evaluate(context):
+        config_dir = Path(get_package_share_directory('local_planner')) / 'config'
+        follower_config = config_dir / LaunchConfiguration('follower_config').perform(context)
+        safety_file = config_dir / 'navigation_safety.yaml'
+        safety_parameters = [str(safety_file)] if safety_file.is_file() else []
+        nodes.extend([
+            Node(
+                package='local_planner', executable='cmd_vel_guard', name='cmd_vel_guard',
+                output='screen',
+                parameters=[*safety_parameters, str(follower_config), str(params), sim_time],
+            ),
+            Node(
+                package='local_planner', executable='pathFollower', name='pathFollower',
+                output='screen', parameters=[str(follower_config), sim_time],
+            ),
+        ])
+    nodes.append(Node(
+        package='rviz2', executable='rviz2', name='rviz2',
+        condition=IfCondition(LaunchConfiguration('start_rviz')),
+        parameters=[sim_time],
+    ))
+    return nodes
 
 
 def generate_launch_description():
@@ -14,10 +55,9 @@ def generate_launch_description():
     ])
     return LaunchDescription([
         DeclareLaunchArgument('params_file', default_value=default_params),
-        Node(
-            package='bspline_local_planner',
-            executable='bspline_local_planner_node',
-            parameters=[LaunchConfiguration('params_file')],
-            output='screen',
-        ),
+        DeclareLaunchArgument('use_sim_time', default_value='false'),
+        DeclareLaunchArgument('start_rviz', default_value='false'),
+        DeclareLaunchArgument('follower_config', default_value='d1m.yaml'),
+        DeclareLaunchArgument('with_follower', default_value='true'),
+        OpaqueFunction(function=launch_nodes),
     ])
