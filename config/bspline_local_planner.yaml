@@ -14,8 +14,11 @@ bspline_local_planner_node:
     # Crop radius and voxel size in meters. The grid has one ground layer.
     local_map_radius: 5.0
     map_resolution: 0.12
-    # Circumscribes a 1.0 m by 0.47 m footprint; voxel inflation adds margin.
-    inflation_radius: 0.56
+    vehicle_length: 1.0
+    vehicle_width: 0.47
+    footprint_padding: 0.0
+    # Search and optimization use inflation slightly above the vehicle's half-width.
+    inflation_radius: 0.28
     # /terrain_map intensity is traversability [0, 1]. Lower values are obstacles.
     # Keep terrain points strictly between the two height limits (meters).
     obstacle_height_thresh: 0.2
@@ -23,7 +26,7 @@ bspline_local_planner_node:
     terrain_max_height: 1.0
     publish_cloud_crop: false
 
-    # Distances are in meters. Keep the horizon inside the inflated crop.
+    # Distances are in meters. Keep the footprint inside the terrain crop.
     planning_horizon: 3.0
     goal_tolerance: 0.2
     path_sample_spacing: 0.08

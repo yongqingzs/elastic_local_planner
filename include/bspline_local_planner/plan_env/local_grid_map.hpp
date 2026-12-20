@@ -68,6 +68,8 @@ public:
   bool isIndexInMap(const Eigen::Vector3i &index) const;
   bool isBoxFree(const Eigen::Vector3d &lower, const Eigen::Vector3d &upper) const;
   bool isSegmentFree(const Eigen::Vector3d &start, const Eigen::Vector3d &end) const;
+  // Check an oriented rectangle against raw occupancy in the layer containing z = 0.
+  bool isFootprintFree(const Eigen::Vector2d &center, double yaw, double length, double width) const;
 
 private:
   static Eigen::Vector3d pointPosition(const Eigen::Vector3d &point) { return point; }

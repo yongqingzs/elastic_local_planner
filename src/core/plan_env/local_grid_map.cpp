@@ -229,4 +229,45 @@ bool LocalGridMap::isSegmentFree(const Eigen::Vector3d &start, const Eigen::Vect
       isSegmentFree(start, middle, depth + 1) && isSegmentFree(middle, end, depth + 1);
 }
 
+bool LocalGridMap::isFootprintFree(const Eigen::Vector2d &center, double yaw,
+                                  double length, double width) const
+{
+  if (!center.allFinite() || !std::isfinite(yaw) ||
+      !std::isfinite(length) || length <= 0 || !std::isfinite(width) || width <= 0)
+    return false;
+
+  const Eigen::Vector2d u(std::cos(yaw), std::sin(yaw));
+  const Eigen::Vector2d v(-u.y(), u.x());
+  const Eigen::Vector2d extent = (length / 2) * u.cwiseAbs() + (width / 2) * v.cwiseAbs();
+  const Eigen::Vector2d lower = center - extent;
+  const Eigen::Vector2d upper = center + extent;
+  const Eigen::Vector3d lower_ground(lower.x(), lower.y(), 0.0);
+  const Eigen::Vector3d upper_ground(upper.x(), upper.y(), 0.0);
+  if (!isInMap(lower_ground) || !isInMap(upper_ground))
+    return false;
+  if (occupied_.empty())
+    return true;
+
+  const double resolution = getResolution();
+  const Eigen::Vector3i first = positionToIndex(lower_ground);
+  const Eigen::Vector3i last = positionToIndex(upper_ground);
+  // Include neighbors at grid boundaries so touching a voxel counts as collision.
+  for (int x = std::max(0, first.x() - 1); x <= std::min(last.x() + 1, dimensions_.x() - 1); ++x)
+    for (int y = std::max(0, first.y() - 1); y <= std::min(last.y() + 1, dimensions_.y() - 1); ++y)
+    {
+      if (!occupied_.count(address({x, y, first.z()})))
+        continue;
+
+      const Eigen::Vector2d voxel_lower =
+          parameters_.min_bound.head<2>() + resolution * Eigen::Vector2d(x, y);
+      const Eigen::Vector2d voxel_half = Eigen::Vector2d::Constant(resolution / 2);
+      const Eigen::Vector2d delta = voxel_lower + voxel_half - center;
+      if ((delta.cwiseAbs().array() <= (extent + voxel_half).array()).all() &&
+          std::abs(delta.dot(u)) <= length / 2 + voxel_half.dot(u.cwiseAbs()) &&
+          std::abs(delta.dot(v)) <= width / 2 + voxel_half.dot(v.cwiseAbs()))
+        return false;
+    }
+  return true;
+}
+
 } // namespace bspline_local_planner

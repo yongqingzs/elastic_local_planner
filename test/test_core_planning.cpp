@@ -139,6 +139,51 @@ TEST_F(CorePlanning, NonFinitePointsAreIgnored)
   EXPECT_EQ(map->getOccupancy(Vec3(nan, 0, 0)), -1);
 }
 
+TEST(LocalGridMapFootprint, FitsNarrowCorridorOnlyWhenAligned)
+{
+  GridMapParameters parameters;
+  parameters.min_bound = {-1.01, -1.01, -0.01};
+  parameters.max_bound = {1.01, 1.01, 0.01};
+  parameters.resolution = 0.02;
+  parameters.robot_radius = 0.28;
+  LocalGridMap map(parameters);
+  std::vector<Vec3> walls;
+  // The inner edges of the wall voxels are at y = +/-0.31 m.
+  for (int i = -30; i <= 30; ++i)
+  {
+    walls.emplace_back(i * parameters.resolution, -0.32, 0.0);
+    walls.emplace_back(i * parameters.resolution, 0.32, 0.0);
+  }
+  map.insertPointCloud(walls);
+  EXPECT_TRUE(map.isFootprintFree(Eigen::Vector2d::Zero(), 0.0, 1.0, 0.47));
+  EXPECT_FALSE(map.isFootprintFree(Eigen::Vector2d::Zero(), std::acos(0.0), 1.0, 0.47));
+}
+
+TEST_F(CorePlanning, RotatedFootprintIntersectsOnlyVoxelsInsideItsOutline)
+{
+  const Eigen::Vector2d center = Eigen::Vector2d::Zero();
+  const double yaw = std::acos(-1.0) / 4.0;
+  map->insertPointCloud({Vec3(-0.45, 0.45, 0.0), Vec3(0.15, 0.45, 0.35)});
+  EXPECT_TRUE(map->isFootprintFree(center, yaw, 1.0, 0.47));
+
+  // The voxel overlaps a rotated corner even though its center is outside the footprint.
+  map->insertPointCloud({Vec3(0.15, 0.55, 0.0)});
+  EXPECT_TRUE(map->isFootprintFree(center, 0.0, 1.0, 0.47));
+  EXPECT_FALSE(map->isFootprintFree(center, yaw, 1.0, 0.47));
+}
+
+TEST_F(CorePlanning, FootprintRejectsOutOfBoundsAndInvalidInputs)
+{
+  const Eigen::Vector2d center(3.6, 0.0);
+  EXPECT_TRUE(map->isFootprintFree(center, std::acos(0.0), 1.0, 0.47));
+  EXPECT_FALSE(map->isFootprintFree(center, 0.0, 1.0, 0.47));
+  EXPECT_FALSE(map->isFootprintFree(center, std::acos(-1.0) / 4.0, 1.0, 0.47));
+  const Eigen::Vector2d origin = Eigen::Vector2d::Zero();
+  EXPECT_FALSE(map->isFootprintFree(origin, 0.0, 0.0, 0.47));
+  EXPECT_FALSE(map->isFootprintFree(origin, 0.0, 1.0, -0.47));
+  EXPECT_FALSE(map->isFootprintFree(origin, std::numeric_limits<double>::quiet_NaN(), 1.0, 0.47));
+}
+
 TEST_F(CorePlanning, RaycastClearsOldHitsAndPreservesCurrentEndpoints)
 {
   struct PointXYZ { float x, y, z; };

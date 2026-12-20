@@ -161,13 +161,21 @@ public:
     const bool publish_crop = declare_parameter<bool>("publish_cloud_crop", false);
     GridMapParameters grid;
     grid.resolution = positiveParameter("map_resolution", 0.12);
-    grid.robot_radius = positiveParameter("inflation_radius", 0.56);
+    grid.robot_radius = positiveParameter("inflation_radius", 0.28);
+    const double vehicle_length = positiveParameter("vehicle_length", 1.0);
+    const double vehicle_width = positiveParameter("vehicle_width", 0.47);
+    const double padding = declare_parameter<double>("footprint_padding", 0.0);
+    if (!std::isfinite(padding) || padding < 0.0)
+      throw std::invalid_argument("footprint_padding must be finite and non-negative");
+    footprint_length_ = vehicle_length + 2.0 * padding;
+    footprint_width_ = vehicle_width + 2.0 * padding;
     // Every obstacle in the configured height crop occupies the ground column.
     grid.robot_min_height = 0.0;
     grid.robot_max_height = 0.0;
     grid.min_bound = {-terrain_filter_.radius, -terrain_filter_.radius, -grid.resolution / 2};
     grid.max_bound = {terrain_filter_.radius, terrain_filter_.radius, grid.resolution / 2};
-    usable_radius_ = terrain_filter_.radius - grid.robot_radius - std::sqrt(2.0) * grid.resolution;
+    usable_radius_ = terrain_filter_.radius - 0.5 * std::hypot(footprint_length_, footprint_width_) -
+        std::sqrt(2.0) * grid.resolution;
     if (world_frame_.empty() || body_frame_.empty() || world_frame_ == body_frame_ ||
         !std::isfinite(terrain_filter_.min_height) || !std::isfinite(terrain_filter_.max_height) ||
         terrain_filter_.min_height >= terrain_filter_.max_height ||
@@ -736,6 +744,20 @@ private:
     }
   }
 
+  bool isFootprintSegmentFree(const Eigen::Vector2d &start, const Eigen::Vector2d &delta,
+                              double yaw) const
+  {
+    const double step = std::min(map_->getResolution() * 0.5, 0.1);
+    const auto steps = static_cast<std::size_t>(std::max(1.0, std::ceil(delta.norm() / step)));
+    for (std::size_t i = 0; i <= steps; ++i)
+    {
+      const Eigen::Vector2d center = start + (static_cast<double>(i) / steps) * delta;
+      if (!map_->isFootprintFree(center, yaw, footprint_length_, footprint_width_))
+        return false;
+    }
+    return true;
+  }
+
   Path followReference(const Header &header, const ReferencePath &reference,
                        const Eigen::Isometry3d &planning_from_world)
   {
@@ -746,10 +768,15 @@ private:
     {
       Vec3 point = planning_from_world * world_point;
       point.z() = 0.0;
-      if (point.norm() >= usable_radius_ || !map_->isSegmentFree(points.back(), point))
+      if (!point.allFinite() || point.norm() >= usable_radius_)
         return output;
-      if ((point - points.back()).norm() > 1e-8)
-        points.push_back(point);
+      const Vec3 delta = point - points.back();
+      if (delta.norm() <= 1e-8)
+        continue;
+      if (!isFootprintSegmentFree(points.back().head<2>(), delta.head<2>(),
+                                  std::atan2(delta.y(), delta.x())))
+        return output;
+      points.push_back(point);
     }
     if (points.size() < 2)
       return output;
@@ -950,7 +977,7 @@ private:
     if (aligning_yaw)
     {
       resetBlockage();
-      if (map_->isSegmentFree(Vec3::Zero(), Vec3::Zero()))
+      if (map_->isFootprintFree(Eigen::Vector2d::Zero(), 0.0, footprint_length_, footprint_width_))
       {
         auto &pose = output.poses.emplace_back();
         pose.header = header;
@@ -967,14 +994,22 @@ private:
       const auto sample = [&]() {
         auto candidate = sampleBodyPath(planner_->localTrajectory().position,
                                         Eigen::Isometry3d::Identity(), header, path_spacing_);
-        Vec3 last = start;
+        Eigen::Vector2d last = start.head<2>();
         for (const auto &pose : candidate.poses)
         {
           const Vec3 point = positionOf(pose.pose.position);
-          // Downstream consumers join samples with straight segments.
-          if (point.norm() >= usable_radius_ || !map_->isSegmentFree(last, point))
+          if (!point.allFinite() || point.norm() >= usable_radius_)
             return output;
-          last = point;
+
+          // Downstream consumers join samples with straight segments.
+          const Eigen::Vector2d delta = point.head<2>() - last;
+          const auto &orientation = pose.pose.orientation;
+          const double yaw = candidate.poses.size() > 1 && delta.squaredNorm() > 1e-16 ?
+              std::atan2(delta.y(), delta.x()) :
+              2.0 * std::atan2(orientation.z, orientation.w);
+          if (!isFootprintSegmentFree(last, delta, yaw))
+            return output;
+          last = point.head<2>();
         }
         return candidate.poses.size() > 1 ? candidate : output;
       };
@@ -1034,7 +1069,7 @@ private:
 
   std::string world_frame_, body_frame_;
   double terrain_timeout_, odom_timeout_, lease_timeout_, horizon_, goal_tolerance_, path_spacing_;
-  double usable_radius_;
+  double usable_radius_, footprint_length_, footprint_width_;
   TerrainFilter terrain_filter_;
   LocalGridMap::Ptr map_;
   std::unique_ptr<PlannerManager> planner_;

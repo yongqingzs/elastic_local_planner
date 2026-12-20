@@ -167,6 +167,17 @@ class TestPlannerNode(unittest.TestCase):
                     return path
         self.fail('Timed out waiting for the expected local path')
 
+    def assert_footprint_clear(self, path, obstacle_x):
+        for pose in path.poses:
+            point = pose.pose.position
+            orientation = pose.pose.orientation
+            yaw = 2.0 * math.atan2(orientation.z, orientation.w)
+            dx, dy = obstacle_x - point.x, -point.y
+            along = dx * math.cos(yaw) + dy * math.sin(yaw)
+            across = -dx * math.sin(yaw) + dy * math.cos(yaw)
+            self.assertTrue(abs(along) > 0.5 or abs(across) > 0.235, (along, across))
+            self.assertEqual(pose.header, path.header)
+
     def test_inputs_detour_and_safe_stop(self):
         route = self.make_path([(10.0, 0.0), (10.0, 4.0)])
         clear = [(1.45, 0.0, 0.0, 0.8)]
@@ -196,20 +207,16 @@ class TestPlannerNode(unittest.TestCase):
 
         obstacle = [(1.45, 0.0, 0.0, 0.05)]
         detour = self.wait_for_path(obstacle, route, lambda path: moving(path) and
-                                    max(abs(p.pose.position.y) for p in path.poses) > 0.55)
-        for pose in detour.poses:
-            point = pose.pose.position
-            self.assertGreater(math.hypot(point.x - 1.45, point.y), 0.55)
-            self.assertEqual(pose.header, detour.header)
+                                    max(abs(p.pose.position.y) for p in path.poses) > 0.235)
+        self.assert_footprint_clear(detour, 1.45)
         occupied_lookahead = [(3.0, 0.0, 0.0, 0.05)]
         offset_path = self.wait_for_path(occupied_lookahead, route, lambda path: moving(path) and
-                                         abs(path.poses[-1].pose.position.y) > 0.55)
+                                         abs(path.poses[-1].pose.position.y) > 0.235)
         self.assertAlmostEqual(offset_path.poses[-1].pose.position.x, 3.0, places=4)
-        for pose in offset_path.poses:
-            point = pose.pose.position
-            self.assertGreater(math.hypot(point.x - 3.0, point.y), 0.55)
+        self.assert_footprint_clear(offset_path, 3.0)
         terminal_route = self.make_path([(10.0, 0.0), (10.0, 3.0)])
-        self.wait_for_path(occupied_lookahead, terminal_route, stopped, min_delay=0.25)
+        # The obstacle clears inflation at the goal but intersects the front of the vehicle.
+        self.wait_for_path([(3.48, 0.0, 0.0, 0.05)], terminal_route, stopped, min_delay=0.25)
         self.wait_for_path([], route, moving)
 
         event_route = self.make_path([(10.0, 0.0), (9.0, 3.0)])
@@ -299,12 +306,14 @@ class TestPlannerNode(unittest.TestCase):
         self.wait_for_path([], route, moving)
         self.wait_for_path(obstacle, route, stopped, min_delay=0.2)
         self.wait_for_path([], route, moving)
+        self.wait_for_path([(3.48, 0.0, 0.0, 0.05)], route, stopped, min_delay=0.2)
         self.assertFalse(self.blocks)
 
         self.configure_segment(3, route)
         self.set_policy('avoid')
-        self.wait_for_path(obstacle, route, lambda path: moving(path) and
-                           max(abs(p.pose.position.y) for p in path.poses) > 0.55)
+        detour = self.wait_for_path(obstacle, route, lambda path: moving(path) and
+                                    max(abs(p.pose.position.y) for p in path.poses) > 0.235)
+        self.assert_footprint_clear(detour, 1.45)
 
         recovery = []
 
