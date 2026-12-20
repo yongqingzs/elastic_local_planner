@@ -48,6 +48,7 @@ namespace bspline_local_planner
       double clearance{0.2};
       double max_velocity{1.0};
       double max_acceleration{2.0};
+      int max_iterations{200};
     };
 
     BsplineOptimizer(LocalGridMap::Ptr map, const Parameters &parameters, bool search_3d = false);
@@ -81,6 +82,7 @@ namespace bspline_local_planner
     double dist0_;             // safe distance
     double max_vel_, max_acc_; // dynamic limits
     bool search_3d_;
+    int max_iterations_;
 
     int variable_num_;              // optimization variables
     int iter_num_;                  // iteration of the solver

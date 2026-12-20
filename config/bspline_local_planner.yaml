@@ -1,0 +1,33 @@
+bspline_local_planner_node:
+  ros__parameters:
+    # Odometry supplies the world frame when its header has a frame ID.
+    world_frame_id: odom
+    # The follower receives planar x/y and tangent yaw in this frame.
+    body_frame_id: body
+
+    replan_rate_hz: 10.0
+    # Limits on both header age and time since reception (seconds).
+    terrain_timeout: 0.3
+    odom_timeout: 0.5
+    event_lease_timeout: 1.0
+
+    # Crop radius and voxel size in meters. The grid has one ground layer.
+    local_map_radius: 5.0
+    map_resolution: 0.12
+    # Circumscribes a 1.0 m by 0.47 m footprint; voxel inflation adds margin.
+    inflation_radius: 0.56
+    # /terrain_map intensity is traversability [0, 1]. Lower values are obstacles.
+    # Keep terrain points strictly between the two height limits (meters).
+    obstacle_height_thresh: 0.2
+    terrain_min_height: -1.0
+    terrain_max_height: 1.0
+    publish_cloud_crop: false
+
+    # Distances are in meters. Keep the horizon inside the inflated crop.
+    planning_horizon: 3.0
+    goal_tolerance: 0.2
+    path_sample_spacing: 0.08
+    control_point_spacing: 0.25
+    max_velocity: 1.0       # m/s
+    max_acceleration: 2.0   # m/s^2
+    optimization_iterations: 40  # Per optimizer invocation.

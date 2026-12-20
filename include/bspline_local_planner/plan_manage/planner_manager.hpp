@@ -25,6 +25,9 @@ public:
                      const Eigen::Vector3d &start_acceleration, const Eigen::Vector3d &goal,
                      const Eigen::Vector3d &goal_velocity);
 
+  // Seed a replan from the polynomial most recently stored by planGlobalTraj.
+  bool reboundReplanFromGlobal();
+
   // Creates the stationary hold trajectory at the supplied stop position.
   bool planEmergencyStop(const Eigen::Vector3d &stop_position);
 
@@ -36,6 +39,10 @@ public:
   const LocalGridMap &map() const { return *map_; }
 
 private:
+  bool replan(const Eigen::Vector3d &start, const Eigen::Vector3d &start_velocity,
+              const Eigen::Vector3d &start_acceleration, const Eigen::Vector3d &goal,
+              const Eigen::Vector3d &goal_velocity, const Eigen::Vector3d &goal_acceleration,
+              const GlobalTrajData *seed);
   void setLocalTrajectory(const Eigen::MatrixXd &control_points, double interval);
 
   LocalGridMap::Ptr map_;

@@ -88,7 +88,8 @@ std::vector<Vec3> resamplePolyline(const std::vector<Vec3> &path, std::size_t se
 PlannerManager::PlannerManager(LocalGridMap::Ptr map, const PlanParameters &parameters)
 : map_(std::move(map)), parameters_(parameters),
   optimizer_(map_, {1.0, 1.0, 0.1, 1.0, 0.2, parameters.max_velocity,
-                    parameters.max_acceleration}, parameters.search_3d),
+                    parameters.max_acceleration, parameters.optimization_iterations},
+             parameters.search_3d),
   search_(map_, parameters.search_3d)
 {
   if (!std::isfinite(parameters_.control_point_spacing) || parameters_.control_point_spacing <= 0)
@@ -129,13 +130,34 @@ bool PlannerManager::reboundReplan(const Vec3 &start_position, const Vec3 &start
                                   const Vec3 &start_acceleration, const Vec3 &goal_position,
                                   const Vec3 &goal_velocity)
 {
+  return replan(start_position, start_velocity, start_acceleration, goal_position, goal_velocity,
+                Vec3::Zero(), nullptr);
+}
+
+bool PlannerManager::reboundReplanFromGlobal()
+{
+  if (global_.duration <= 0.0)
+    return false;
+  const auto &trajectory = global_.position;
+  const double end = global_.duration;
+  return replan(trajectory.evaluate(0.0), trajectory.evaluateVel(0.0), trajectory.evaluateAcc(0.0),
+                trajectory.evaluate(end), trajectory.evaluateVel(end), trajectory.evaluateAcc(end),
+                &global_);
+}
+
+bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_velocity,
+                            const Vec3 &start_acceleration, const Vec3 &goal_position,
+                            const Vec3 &goal_velocity, const Vec3 &goal_acceleration,
+                            const GlobalTrajData *seed)
+{
   const Boundary start{start_position, start_velocity, start_acceleration};
-  const Boundary goal{goal_position, goal_velocity, Vec3::Zero()};
+  const Boundary goal{goal_position, goal_velocity, goal_acceleration};
   if (!start.isFinite() || !goal.isFinite() || map_->getInflateOccupancy(start.position) != 0 ||
       map_->getInflateOccupancy(goal.position) != 0 ||
       start.velocity.norm() > parameters_.max_velocity ||
       goal.velocity.norm() > parameters_.max_velocity ||
-      start.acceleration.norm() > parameters_.max_acceleration)
+      start.acceleration.norm() > parameters_.max_acceleration ||
+      goal.acceleration.norm() > parameters_.max_acceleration)
     return false;
 
   auto accept = [&](Eigen::MatrixXd points, double interval) {
@@ -178,7 +200,7 @@ bool PlannerManager::reboundReplan(const Vec3 &start_position, const Vec3 &start
 
   const double distance = (goal.position - start.position).norm();
   if (distance <= 1e-9 && start.velocity.isZero() &&
-      start.acceleration.isZero() && goal.velocity.isZero())
+      start.acceleration.isZero() && goal.velocity.isZero() && goal.acceleration.isZero())
     return planEmergencyStop(start.position);
 
   const auto segmentCount = [&](double length) {
@@ -187,12 +209,12 @@ bool PlannerManager::reboundReplan(const Vec3 &start_position, const Vec3 &start
                                        static_cast<double>(max_segments)));
   };
 
-  const double duration = timeForDistance(distance, parameters_);
+  const double duration = seed ? seed->duration : timeForDistance(distance, parameters_);
   if (!std::isfinite(duration))
     return false;
   const int segments = segmentCount(distance);
   const double interval = duration / segments;
-  const auto polynomial = PolynomialTraj::one_segment_traj_gen(
+  const auto polynomial = seed ? seed->position : PolynomialTraj::one_segment_traj_gen(
       start.position, start.velocity, start.acceleration, goal.position, goal.velocity,
       goal.acceleration, duration);
   std::vector<Vec3> samples;

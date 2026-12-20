@@ -103,6 +103,16 @@ TEST_F(CorePlanning, SingleObstacleInflatesAndBothPlannersDetour)
   EXPECT_GT(map->getSignedDistance(goal), 0);
 }
 
+TEST_F(CorePlanning, FreshGlobalSeedProducesAFreeLocalPath)
+{
+  PlannerManager planner(map);
+  EXPECT_FALSE(planner.reboundReplanFromGlobal());
+  EXPECT_FALSE(planner.reboundReplan(start, Vec3(2, 0, 0), Vec3::Zero(), goal, Vec3::Zero()));
+  ASSERT_TRUE(planner.planGlobalTraj(start, goal));
+  ASSERT_TRUE(planner.reboundReplanFromGlobal());
+  expectFreePath(planner.sampleLocalPath(0.02));
+}
+
 TEST_F(CorePlanning, ResetClearsRawAndInflatedOccupancy)
 {
   map->insertPointCloud({obstacle, obstacle + Vec3(0.1, 0.0, 0.0)});

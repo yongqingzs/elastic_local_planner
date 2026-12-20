@@ -74,8 +74,11 @@ namespace bspline_local_planner
   : grid_map_(std::move(map)), a_star_(grid_map_, search_3d),
     lambda1_(p.smoothness_weight), lambda2_(p.collision_weight),
     lambda3_(p.feasibility_weight), lambda4_(p.fitness_weight), dist0_(p.clearance),
-    max_vel_(p.max_velocity), max_acc_(p.max_acceleration), search_3d_(search_3d)
+    max_vel_(p.max_velocity), max_acc_(p.max_acceleration), search_3d_(search_3d),
+    max_iterations_(p.max_iterations)
   {
+    if (max_iterations_ <= 0)
+      throw std::invalid_argument("Optimizer iteration limit must be positive");
     for (const double value : {lambda1_, lambda2_, lambda3_, lambda4_, dist0_, max_vel_, max_acc_})
       if (!std::isfinite(value) || value <= 0)
         throw std::invalid_argument("Optimizer weights, clearance and limits must be positive");
@@ -572,7 +575,7 @@ namespace bspline_local_planner
     lbfgs::lbfgs_parameter_t parameters;
     lbfgs::lbfgs_load_default_parameters(&parameters);
     parameters.mem_size = 16;
-    parameters.max_iterations = 200;
+    parameters.max_iterations = max_iterations_;
     parameters.g_epsilon = 0.01;
 
     new_lambda2_ = lambda2_;
@@ -613,7 +616,7 @@ namespace bspline_local_planner
     lbfgs::lbfgs_parameter_t parameters;
     lbfgs::lbfgs_load_default_parameters(&parameters);
     parameters.mem_size = 16;
-    parameters.max_iterations = 200;
+    parameters.max_iterations = max_iterations_;
     parameters.g_epsilon = 0.001;
     double cost;
     const int result = lbfgs::lbfgs_optimize(

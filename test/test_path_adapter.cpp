@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <cmath>
+#include <limits>
+#include <utility>
+
+#include <gtest/gtest.h>
+
+#include "bspline_local_planner/node/event_path_state.hpp"
+#include "bspline_local_planner/node/path_adapter.hpp"
+
+namespace bspline_local_planner
+{
+namespace
+{
+using Vec3 = Eigen::Vector3d;
+using Path = nav_msgs::msg::Path;
+using Status = diagnostic_msgs::msg::DiagnosticStatus;
+
+Path makePath(std::initializer_list<Vec3> points)
+{
+  Path path;
+  path.header.frame_id = "odom";
+  for (const auto &point : points)
+  {
+    auto &pose = path.poses.emplace_back();
+    pose.pose.position.x = point.x();
+    pose.pose.position.y = point.y();
+    pose.pose.position.z = point.z();
+  }
+  return path;
+}
+
+TEST(PathAdapter, OdometryPoseTransformsWithAndWithoutTilt)
+{
+  geometry_msgs::msg::Pose pose;
+  pose.position.x = 3.0;
+  pose.position.y = 4.0;
+  pose.position.z = 1.0;
+  const Eigen::Quaterniond rotation(Eigen::AngleAxisd(std::acos(-1) / 2, Vec3::UnitZ()) *
+                                    Eigen::AngleAxisd(0.3, Vec3::UnitX()));
+  pose.orientation.x = rotation.x() * 2;
+  pose.orientation.y = rotation.y() * 2;
+  pose.orientation.z = rotation.z() * 2;
+  pose.orientation.w = rotation.w() * 2;
+  const auto world = worldFromBody(pose);
+  ASSERT_TRUE(world);
+  const Vec3 body_point(2.0, 0.5, -0.2);
+  const Vec3 world_point = *world * body_point;
+  EXPECT_TRUE(world_point.isApprox(rotation * body_point + Vec3(3, 4, 1)));
+  EXPECT_TRUE((world->inverse() * world_point).isApprox(body_point));
+  const auto level = worldFromLevelBody(*world);
+  EXPECT_TRUE((level * body_point).isApprox(Vec3(2.5, 6.0, 0.8)));
+  pose.orientation = geometry_msgs::msg::Quaternion{};
+  pose.orientation.w = 0.0;
+  EXPECT_FALSE(worldFromBody(pose));
+}
+
+TEST(PathAdapter, CropsByHeightRadiusAndLowTraversability)
+{
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<TerrainPoint> points{
+    {{1.0, 0, -0.4}, 0.1}, {{1.0, 0, 0.3}, 0.2}, {{1.0, 0, 0.0}, 0.9},
+    {{1.0, 0, 1.0}, 0.0}, {{1.0, 0, -1.1}, 0.0}, {{5.5, 0, 0}, 0.0},
+    {{nan, 0, 0}, 0.1}, {{1.0, 0, 0}, nan}};
+  Eigen::Isometry3d local = Eigen::Isometry3d::Identity();
+  local.translation().x() = -0.5;
+  const auto obstacles = cropObstacles(points, local, {});
+  ASSERT_EQ(obstacles.size(), 1u);
+  EXPECT_TRUE(obstacles.front().position.isApprox(Vec3(0.5, 0, -0.4)));
+  EXPECT_DOUBLE_EQ(obstacles.front().intensity, 0.1);
+}
+
+TEST(PathAdapter, ProjectsOnSegmentsAndKeepsForwardProgress)
+{
+  ReferencePath reference;
+  const auto path = makePath({{0, 0, 0}, {2, 0, 0}, {2, 0, 0}, {2, 4, 0}});
+  ASSERT_TRUE(reference.update(path, "odom"));
+  const auto target = reference.select({1.5, 0.3, 0}, 1.5, 0.2);
+  ASSERT_TRUE(target);
+  EXPECT_TRUE(target->position.isApprox(Vec3(2, 1, 0)));
+  EXPECT_NEAR(target->closest_arc, 1.5, 1e-9);
+  EXPECT_FALSE(target->reached);
+
+  ASSERT_TRUE(reference.update(path, "odom"));
+  const auto behind = reference.select({0, 0, 0}, 1.5, 0.2);
+  ASSERT_TRUE(behind);
+  EXPECT_DOUBLE_EQ(behind->closest_arc, target->closest_arc);
+  const auto end = reference.select({2.1, 3.9, 0.5}, 1.5, 0.2);
+  ASSERT_TRUE(end);
+  EXPECT_TRUE(end->reached);
+  EXPECT_TRUE(end->position.isApprox(Vec3(2, 4, 0)));
+  EXPECT_FALSE(reference.update(path, "other"));
+  EXPECT_FALSE(reference.select(Vec3::Zero(), 1.0, 0.2));
+}
+
+TEST(PathAdapter, NearEndpointOfLoopStillTracksTheStart)
+{
+  ReferencePath reference;
+  ASSERT_TRUE(reference.update(makePath({{0, 0, 0}, {2, 0, 0}, {0, 0, 0}}), "odom"));
+  const auto target = reference.select(Vec3::Zero(), 1.0, 0.2);
+  ASSERT_TRUE(target);
+  EXPECT_FALSE(target->reached);
+  EXPECT_TRUE(target->position.isApprox(Vec3(1, 0, 0)));
+}
+
+TEST(PathAdapter, SamplesUniformDistancesAndBodyTangentYaw)
+{
+  Eigen::MatrixXd controls(3, 7);
+  controls.setZero();
+  controls.row(0) << 0, 0, 0, 1, 2, 2, 2;
+  const UniformBspline spline(controls, 3, 1.0);
+  Eigen::Isometry3d body = Eigen::Isometry3d::Identity();
+  body.linear() = Eigen::AngleAxisd(std::acos(-1) / 2, Vec3::UnitZ()).toRotationMatrix();
+  body.translation().x() = 0.5;
+  std_msgs::msg::Header header;
+  header.frame_id = "body";
+  header.stamp.sec = 12;
+  const auto path = sampleBodyPath(spline, body, header, 0.21);
+  ASSERT_EQ(path.poses.size(), 11u);
+  EXPECT_EQ(path.header, header);
+  EXPECT_NEAR(path.poses.front().pose.position.y, 0.0, 1e-8);
+  EXPECT_NEAR(path.poses.back().pose.position.y, 2.0, 1e-8);
+  for (std::size_t i = 0; i < path.poses.size(); ++i)
+  {
+    const auto &pose = path.poses[i];
+    EXPECT_EQ(pose.header, header);
+    EXPECT_NEAR(pose.pose.position.x, 0.5, 1e-8);
+    EXPECT_NEAR(pose.pose.position.y, i * 0.2, 1e-3);
+    EXPECT_NEAR(pose.pose.orientation.z, std::sqrt(0.5), 1e-8);
+    EXPECT_NEAR(pose.pose.orientation.w, std::sqrt(0.5), 1e-8);
+  }
+  EXPECT_TRUE(sampleBodyPath(UniformBspline{}, body, header, 0.2).poses.empty());
+}
+
+Status lease(std::string state, std::string revision, std::string session = "session-a",
+             std::string segment = "3")
+{
+  Status message;
+  message.name = "event_replanning";
+  message.message = std::move(state);
+  for (const auto &entry : {std::pair{"task_id", std::string("2")},
+                            std::pair{"segment_id", segment}, std::pair{"session_id", session},
+                            std::pair{"revision", revision}})
+  {
+    auto &value = message.values.emplace_back();
+    value.key = entry.first;
+    value.value = entry.second;
+  }
+  return message;
+}
+
+Path::ConstSharedPtr eventPlan(unsigned revision)
+{
+  auto path = std::make_shared<Path>(makePath({{0, 0, 0}, {1, 0, 0}}));
+  path->header.stamp.nanosec = revision;
+  return path;
+}
+
+TEST(EventPathState, MatchesRevisionInEitherOrderAndExpires)
+{
+  using namespace std::chrono_literals;
+  const auto now = EventPathState::Clock::now();
+  EventPathState state;
+  const auto first = eventPlan(42);
+  state.observePath(first);
+  EXPECT_FALSE(state.usable(now, 1.0));
+  state.observeLease(lease("tracking", "41"), now);
+  EXPECT_FALSE(state.usable(now, 1.0));
+  state.observeLease(lease("tracking", "42"), now);
+  EXPECT_EQ(state.usable(now, 1.0), first);
+  state.observeLease(lease("tracking", "42", "wrong-session"), now + 500ms);
+  EXPECT_FALSE(state.usable(now + 1100ms, 1.0));
+  state.observeLease(lease("tracking", "42"), now + 1100ms);
+  EXPECT_EQ(state.usable(now + 1100ms, 1.0), first);
+  state.observeLease(lease("tracking", "43"), now + 1200ms);
+  EXPECT_FALSE(state.usable(now + 1200ms, 1.0));
+  const auto next = eventPlan(43);
+  state.observePath(next);
+  EXPECT_EQ(state.usable(now + 1200ms, 1.0), next);
+}
+
+TEST(EventPathState, WaitingStoppingAndNewOwnershipRejectOldRevisions)
+{
+  const auto now = EventPathState::Clock::now();
+  EventPathState state;
+  state.observeLease(lease("tracking", "42"), now);
+  state.observePath(eventPlan(42));
+  ASSERT_TRUE(state.usable(now, 1.0));
+  state.observeLease(lease("tracking", "43malformed"), now);
+  state.observeLease(lease("stopped", "41"), now);
+  EXPECT_TRUE(state.usable(now, 1.0));
+  state.observeLease(lease("waiting", "42"), now);
+  EXPECT_FALSE(state.usable(now, 1.0));
+  state.observeLease(lease("stopped", "42"), now);
+  state.observeLease(lease("tracking", "42"), now);
+  state.observePath(eventPlan(42));
+  EXPECT_FALSE(state.usable(now, 1.0));
+  state.observeLease(lease("tracking", "43", "session-b", "4"), now);
+  state.observePath(eventPlan(43));
+  const auto current = state.usable(now, 1.0);
+  ASSERT_TRUE(current);
+  state.observeLease(lease("stopped", "44"), now);
+  EXPECT_EQ(state.usable(now, 1.0), current);
+}
+
+}  // namespace
+}  // namespace bspline_local_planner

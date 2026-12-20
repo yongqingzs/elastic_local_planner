@@ -17,6 +17,7 @@ struct PlanParameters
   double max_acceleration{2.0};
   double control_point_spacing{0.2};
   bool search_3d{false};
+  int optimization_iterations{200};
 };
 
 struct GlobalTrajData

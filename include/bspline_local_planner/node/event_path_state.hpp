@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <string>
+
+#include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#include <nav_msgs/msg/path.hpp>
+
+namespace bspline_local_planner
+{
+
+// Event paths carry the revision in their header stamp and can arrive before
+// or after the corresponding lease.
+class EventPathState
+{
+public:
+  using Clock = std::chrono::steady_clock;
+
+  void observeLease(const diagnostic_msgs::msg::DiagnosticStatus &message, Clock::time_point now);
+  void observePath(nav_msgs::msg::Path::ConstSharedPtr path);
+  nav_msgs::msg::Path::ConstSharedPtr usable(Clock::time_point now, double timeout) const;
+
+private:
+  void acceptPending();
+
+  std::uint64_t task_{0};
+  std::uint64_t segment_{0};
+  std::string session_;
+  std::int64_t revision_{0};
+  bool tracking_{false};
+  bool stopped_{false};
+  Clock::time_point received_{};
+  nav_msgs::msg::Path::ConstSharedPtr accepted_;
+  nav_msgs::msg::Path::ConstSharedPtr pending_;
+};
+
+}  // namespace bspline_local_planner
