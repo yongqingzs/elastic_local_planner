@@ -91,9 +91,12 @@ class TestPlannerNode(unittest.TestCase):
         self.allow_motion = True
         self.forward_velocity = 0.0
         self.paths = deque(maxlen=32)
+        self.turn_previews = deque(maxlen=32)
         self.goals = deque(maxlen=32)
         self.body_goals = deque(maxlen=32)
         self.path_sub = self.node.create_subscription(Path, '/local_path', lambda path: self.paths.append(path), 5)
+        self.turn_preview_sub = self.node.create_subscription(
+            Header, '/local_planner/turn_path_preview', lambda event: self.turn_previews.append(event), 5)
         self.goal_sub = self.node.create_subscription(
             PointStamped, '/local_goal', lambda goal: self.goals.append(goal), sensor)
         self.body_goal_sub = self.node.create_subscription(
@@ -187,6 +190,16 @@ class TestPlannerNode(unittest.TestCase):
         stopped = lambda path: not path.poses
 
         straight = self.wait_for_path(clear, route, moving)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            preview = next((preview for preview in self.turn_previews
+                            if preview.stamp == straight.poses[0].header.stamp), None)
+            if preview is not None:
+                self.assertEqual(preview.frame_id, 'body')
+                break
+            rclpy.spin_once(self.node, timeout_sec=0.02)
+        else:
+            self.fail('Missing turn preview for the multi-pose path')
         self.assertAlmostEqual(straight.poses[-1].pose.position.x, 3.0, places=4)
         self.assertLess(max(abs(p.pose.position.y) for p in straight.poses), 0.01)
         deadline = time.monotonic() + 2.0
@@ -262,7 +275,11 @@ class TestPlannerNode(unittest.TestCase):
 
         self.wait_for_path(clear, self.make_path([]), stopped, min_delay=0.2)
         self.wait_for_path(clear, route, moving)
-        self.wait_for_path(None, route, stopped, min_delay=1.5)
+        empty_path = self.wait_for_path(None, route, stopped, min_delay=1.5)
+        deadline = time.monotonic() + 0.2
+        while time.monotonic() < deadline:
+            rclpy.spin_once(self.node, timeout_sec=0.02)
+        self.assertNotIn(empty_path.header.stamp, [preview.stamp for preview in self.turn_previews])
 
     def call(self, service, name, request):
         client = self.node.create_client(service, name)

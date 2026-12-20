@@ -230,6 +230,7 @@ public:
         });
 
     path_pub_ = create_publisher<Path>("/local_path", 5);
+    turn_preview_pub_ = create_publisher<Header>("/local_planner/turn_path_preview", 5);
     goal_pub_ = create_publisher<Point>("/local_goal", rclcpp::SensorDataQoS());
     body_goal_pub_ = create_publisher<Point>("/local_goal_body", rclcpp::SensorDataQoS());
     if (publish_crop)
@@ -1119,7 +1120,15 @@ private:
     const auto tick = Clock::now();
     try
     {
-      path_pub_->publish(planCycle(header, tick));
+      const auto output = planCycle(header, tick);
+      if (output.poses.size() >= 2)
+      {
+        Header event;
+        event.stamp = output.poses.front().header.stamp;
+        event.frame_id = body_frame_;
+        turn_preview_pub_->publish(event);
+      }
+      path_pub_->publish(output);
     }
     catch (const std::exception &error)
     {
@@ -1195,6 +1204,7 @@ private:
   rclcpp::Subscription<Path>::SharedPtr plan_sub_, event_plan_sub_;
   rclcpp::Subscription<Status>::SharedPtr lease_sub_;
   rclcpp::Publisher<Path>::SharedPtr path_pub_;
+  rclcpp::Publisher<Header>::SharedPtr turn_preview_pub_;
   rclcpp::Publisher<Point>::SharedPtr goal_pub_, body_goal_pub_;
   rclcpp::Publisher<Cloud>::SharedPtr crop_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
