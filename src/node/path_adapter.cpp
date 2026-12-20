@@ -205,15 +205,54 @@ std::optional<LocalTarget> ReferencePath::select(const Vec3 &position, double ho
   progress_ = closest_arc;
   if (arcs_.back() - progress_ <= goal_tolerance &&
       (points_.back() - position).head<2>().norm() <= goal_tolerance)
-    return LocalTarget{points_.back(), progress_, true};
+    return LocalTarget{points_.back(), progress_, true, true};
 
   const double target_arc = progress_ + horizon;
   const auto end = std::upper_bound(arcs_.begin(), arcs_.end(), target_arc);
   if (end == arcs_.end())
-    return LocalTarget{points_.back(), progress_, false};
+    return LocalTarget{points_.back(), progress_, false, true};
   const std::size_t i = end - arcs_.begin();
   const double fraction = (target_arc - arcs_[i - 1]) / (arcs_[i] - arcs_[i - 1]);
-  return LocalTarget{points_[i - 1] + fraction * (points_[i] - points_[i - 1]), progress_, false};
+  return LocalTarget{points_[i - 1] + fraction * (points_[i] - points_[i - 1]), progress_, false, false};
+}
+
+double ReferencePath::distanceTo(const Vec3 &position) const
+{
+  if (points_.empty())
+    return std::numeric_limits<double>::infinity();
+  double distance = (position - points_.front()).head<2>().norm();
+  for (std::size_t i = 1; i < points_.size(); ++i)
+  {
+    const auto offset = (position - points_[i - 1]).head<2>();
+    const Eigen::Vector2d direction = (points_[i] - points_[i - 1]).head<2>() /
+                           (arcs_[i] - arcs_[i - 1]);
+    const double projection = std::clamp(offset.dot(direction), 0.0, arcs_[i] - arcs_[i - 1]);
+    distance = std::min(distance, (offset - projection * direction).norm());
+  }
+  return distance;
+}
+
+std::vector<Vec3> ReferencePath::corridor(double horizon) const
+{
+  std::vector<Vec3> result;
+  if (points_.empty())
+    return result;
+  const double end = std::min(progress_ + horizon, arcs_.back());
+  const auto at = [&](double arc) -> Vec3 {
+    const auto after = std::upper_bound(arcs_.begin(), arcs_.end(), arc);
+    if (after == arcs_.end())
+      return points_.back();
+    const auto i = after - arcs_.begin();
+    const double fraction = (arc - arcs_[i - 1]) / (arcs_[i] - arcs_[i - 1]);
+    return points_[i - 1] + fraction * (points_[i] - points_[i - 1]);
+  };
+  result.push_back(at(progress_));
+  for (auto it = std::upper_bound(arcs_.begin(), arcs_.end(), progress_);
+       it != arcs_.end() && *it < end; ++it)
+    result.push_back(points_[it - arcs_.begin()]);
+  if (end > progress_)
+    result.push_back(at(end));
+  return result;
 }
 
 nav_msgs::msg::Path sampleBodyPath(const UniformBspline &spline,

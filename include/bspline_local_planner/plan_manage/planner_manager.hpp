@@ -31,6 +31,12 @@ public:
   // Creates the stationary hold trajectory at the supplied stop position.
   bool planEmergencyStop(const Eigen::Vector3d &stop_position);
 
+  void resetTrajectories()
+  {
+    global_ = {};
+    local_ = {};
+  }
+
   static std::vector<Eigen::Vector3d> samplePath(const UniformBspline &spline, double time_step);
   std::vector<Eigen::Vector3d> sampleLocalPath(double time_step) const;
   const GlobalTrajData &globalTrajectory() const { return global_; }

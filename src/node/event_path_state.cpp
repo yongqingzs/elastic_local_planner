@@ -29,7 +29,8 @@ std::int64_t revisionOf(const nav_msgs::msg::Path &path)
 }  // namespace
 
 void EventPathState::observeLease(const diagnostic_msgs::msg::DiagnosticStatus &message,
-                                  Clock::time_point now)
+                                  Clock::time_point now, std::uint64_t expected_task,
+                                  std::uint64_t expected_segment, const std::string &expected_session)
 {
   std::string_view task, segment, session, revision, blockage_stamp, detour_stamp;
   for (const auto &entry : message.values)
@@ -50,6 +51,10 @@ void EventPathState::observeLease(const diagnostic_msgs::msg::DiagnosticStatus &
       (!blockage_stamp.empty() && !parseInteger(blockage_stamp, acknowledgement)) ||
       (!detour_stamp.empty() && !parseInteger(detour_stamp, acknowledgement)) ||
       (state != "tracking" && state != "planning" && state != "waiting" && state != "stopped"))
+    return;
+
+  if ((expected_task != 0 && (incoming_task != expected_task || incoming_segment != expected_segment)) ||
+      (!expected_session.empty() && session != expected_session))
     return;
 
   const auto incoming_owner = std::tie(incoming_task, incoming_segment);

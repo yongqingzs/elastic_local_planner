@@ -18,9 +18,18 @@ class EventPathState
 public:
   using Clock = std::chrono::steady_clock;
 
-  void observeLease(const diagnostic_msgs::msg::DiagnosticStatus &message, Clock::time_point now);
+  void observeLease(const diagnostic_msgs::msg::DiagnosticStatus &message, Clock::time_point now,
+                    std::uint64_t expected_task = 0, std::uint64_t expected_segment = 0,
+                    const std::string &expected_session = {});
   void observePath(nav_msgs::msg::Path::ConstSharedPtr path);
   nav_msgs::msg::Path::ConstSharedPtr usable(Clock::time_point now, double timeout) const;
+
+  bool ownedBy(std::uint64_t task, std::uint64_t segment) const
+  {
+    return task_ == task && segment_ == segment;
+  }
+  const std::string &session() const { return session_; }
+  std::int64_t revision() const { return revision_; }
 
 private:
   void acceptPending();

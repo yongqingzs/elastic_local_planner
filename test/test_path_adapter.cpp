@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include "bspline_local_planner/node/motion_block_monitor.hpp"
 #include "bspline_local_planner/node/event_path_state.hpp"
 #include "bspline_local_planner/node/path_adapter.hpp"
 
@@ -205,3 +206,19 @@ TEST(EventPathState, WaitingStoppingAndNewOwnershipRejectOldRevisions)
 
 }  // namespace
 }  // namespace bspline_local_planner
+
+TEST(MotionBlockMonitor, ConfirmsFailuresAndResetsProgress)
+{
+  bspline_local_planner::MotionBlockMonitor monitor;
+  using Block = bspline_local_planner::MotionBlock;
+  EXPECT_EQ(monitor.observe(0, 0, 0, false), Block::NONE);
+  EXPECT_EQ(monitor.observe(2, 0, 0, false), Block::NONE);
+  EXPECT_EQ(monitor.observe(3, 0, 0, false), Block::NO_PATH);
+  EXPECT_EQ(monitor.observe(4, 0, 0, true), Block::NONE);
+  EXPECT_EQ(monitor.observe(7.9, 0, 0, true), Block::NONE);
+  EXPECT_EQ(monitor.observe(8, 0, 0, true), Block::LOW_MOTION);
+  EXPECT_EQ(monitor.observe(8.5, 0.11, 0, true), Block::NONE);
+  EXPECT_EQ(monitor.observe(10, 0.11, 0, false), Block::NONE);
+  monitor.reset();
+  EXPECT_EQ(monitor.observe(100, 0.11, 0, true), Block::NONE);
+}

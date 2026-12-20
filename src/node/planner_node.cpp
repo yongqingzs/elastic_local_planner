@@ -5,16 +5,29 @@
 #include <cstdlib>
 #include <deque>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <utility>
 
+#include <example_interfaces/srv/set_bool.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
+#include <inspection_interfaces/srv/local_planner_configure.hpp>
+#include <inspection_interfaces/srv/navigation_task.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <rcl_interfaces/srv/set_parameters.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/int32.hpp>
+#include <std_msgs/msg/u_int8.hpp>
 
+#include "bspline_local_planner/node/dynamic_safety_gate.hpp"
 #include "bspline_local_planner/node/event_path_state.hpp"
+#include "bspline_local_planner/node/localization_health.hpp"
+#include "bspline_local_planner/node/mode_command.hpp"
+#include "bspline_local_planner/node/motion_block_monitor.hpp"
+#include "bspline_local_planner/node/navigation_goal_state_json.hpp"
 #include "bspline_local_planner/node/path_adapter.hpp"
 #include "bspline_local_planner/plan_manage/planner_manager.hpp"
 
@@ -29,6 +42,30 @@ using Path = nav_msgs::msg::Path;
 using Point = geometry_msgs::msg::PointStamped;
 using Status = diagnostic_msgs::msg::DiagnosticStatus;
 using Vec3 = Eigen::Vector3d;
+using Configure = inspection_interfaces::srv::LocalPlannerConfigure;
+using NavigationTask = inspection_interfaces::srv::NavigationTask;
+using ObstaclePolicy = rcl_interfaces::srv::SetParametersAtomically;
+using EventConfig = rcl_interfaces::srv::SetParameters;
+using ClearLocal = example_interfaces::srv::SetBool;
+using Header = std_msgs::msg::Header;
+using Health = diagnostic_msgs::msg::DiagnosticArray;
+using Bool = std_msgs::msg::Bool;
+using Gait = std_msgs::msg::Int32;
+using String = std_msgs::msg::String;
+using UInt8 = std_msgs::msg::UInt8;
+
+// The follower wire protocol uses FINISHED for both terminal outcomes.
+enum class NavigationState {IDLE, RUNNING, SUCCEEDED, FAILED};
+
+double seconds(Clock::time_point time)
+{
+  return std::chrono::duration<double>(time.time_since_epoch()).count();
+}
+
+double yawOf(const Eigen::Isometry3d &pose)
+{
+  return std::atan2(pose.linear()(1, 0), pose.linear()(0, 0));
+}
 
 struct OdometrySample
 {
@@ -105,6 +142,23 @@ public:
     terrain_filter_.min_height = declare_parameter<double>("terrain_min_height", -1.0);
     terrain_filter_.max_height = declare_parameter<double>("terrain_max_height", 1.0);
     terrain_filter_.obstacle_height_thresh = declare_parameter<double>("obstacle_height_thresh", 0.2);
+    require_health_ = declare_parameter<bool>("localization_health_enabled", true);
+    health_timeout_ = positiveParameter("localization_health_timeout", 0.2);
+    guard_.enabled = declare_parameter<bool>("dynamic_safety_guard_enabled", false);
+    const std::string stop_topic = "/intent_safety_guard/stop_request";
+    const auto guard_topic = declare_parameter<std::string>("dynamic_safety_guard_topic", stop_topic);
+    guard_requests_stop_ = declare_parameter<bool>("dynamic_safety_guard_true_means_stop",
+                                                   guard_topic == stop_topic);
+    guard_.timeout = positiveParameter("dynamic_safety_guard_timeout", 0.5);
+    guard_.fail_closed = declare_parameter<bool>("dynamic_safety_guard_fail_closed", false);
+    monitor_enabled_ = declare_parameter<bool>("motion_block_enabled", true);
+    monitor_.startup_grace = positiveParameter("motion_block_startup_grace", 2.0);
+    monitor_.no_path_timeout = positiveParameter("motion_block_no_path_timeout", 3.0);
+    monitor_.progress_timeout = positiveParameter("motion_block_progress_timeout", 8.0);
+    monitor_.progress_distance = positiveParameter("motion_block_progress_distance", 0.10);
+    escalation_delay_ = positiveParameter("motion_block_escalation_delay", 2.0);
+    clear_enabled_ = declare_parameter<bool>("motion_block_clear_enabled", false);
+    abort_enabled_ = declare_parameter<bool>("motion_block_abort_enabled", false);
     const bool publish_crop = declare_parameter<bool>("publish_cloud_crop", false);
     GridMapParameters grid;
     grid.resolution = positiveParameter("map_resolution", 0.12);
@@ -144,17 +198,24 @@ public:
           cloud_received_ = Clock::now();
         });
     plan_sub_ = create_subscription<Path>("/plan", 5,
-        [this](Path::ConstSharedPtr message) { global_path_ = std::move(message); });
+        [this](Path::ConstSharedPtr message) {
+          if (!quiesced_)
+            global_path_ = std::move(message);
+        });
     event_plan_sub_ = create_subscription<Path>("/multi_map_nav/event_plan", 5,
         [this](Path::ConstSharedPtr message) { event_path_.observePath(std::move(message)); });
     lease_sub_ = create_subscription<Status>("/multi_map_nav/event_path_lease", 5,
-        [this](const Status &message) { event_path_.observeLease(message, Clock::now()); });
+        [this](const Status &message) {
+          event_path_.observeLease(message, Clock::now(), config_.task_id, config_.segment_id,
+                                  event_session_);
+        });
 
     path_pub_ = create_publisher<Path>("/local_path", 5);
     goal_pub_ = create_publisher<Point>("/local_goal", rclcpp::SensorDataQoS());
     body_goal_pub_ = create_publisher<Point>("/local_goal_body", rclcpp::SensorDataQoS());
     if (publish_crop)
       crop_pub_ = create_publisher<Cloud>("/planner_cloud_crop", rclcpp::SensorDataQoS());
+    createContractInterfaces(guard_topic);
     timer_ = create_wall_timer(period, [this] { replan(); });
   }
 
@@ -165,6 +226,274 @@ private:
     if (!std::isfinite(value) || value <= 0)
       throw std::invalid_argument(name + " must be finite and positive");
     return value;
+  }
+
+  void createContractInterfaces(const std::string &guard_topic)
+  {
+    const auto latched = rclcpp::QoS(1).reliable().transient_local();
+    goal_state_pub_ = create_publisher<String>("/local_planner/goal_state", latched);
+    nav_state_pub_ = create_publisher<UInt8>("/local_planner/navigation_state", latched);
+    motion_block_pub_ = create_publisher<Status>("/local_planner/motion_block_state", 10);
+    replan_pub_ = create_publisher<Status>("/local_planner/replan_request", 10);
+    obstacle_pub_ = create_publisher<String>("/navigation/obstacle_policy_state", latched);
+    publishNavigationState();
+    mode_command::publish(obstacle_pub_, "policy", "avoid");
+
+    health_sub_ = create_subscription<Health>("/localization_health", 1,
+        [this](const Health &message) { observeHealth(message); });
+    reset_sub_ = create_subscription<Header>("/localization_reset", latched,
+        [this](const Header &message) {
+          resetEnvironment(std::max(now().nanoseconds(), stampOf(message)));
+          odometry_.clear();
+        });
+    guard_sub_ = create_subscription<Bool>(guard_topic, 1, [this](const Bool &message) {
+      const double tick = seconds(Clock::now());
+      guard_.observe(message.data == guard_requests_stop_, tick);
+      if (guard_.shouldStop(tick))
+      {
+        resetBlockage();
+        publishStop();
+      }
+    });
+    gait_sub_ = create_subscription<Gait>("/robot_gait_state", 1, [this](const Gait &message) {
+      if (gait_ != message.data)
+        resetBlockage();
+      gait_ = message.data;
+    });
+
+    configure_srv_ = create_service<Configure>("/local_planner/configure",
+        [this](Configure::Request::ConstSharedPtr request, Configure::Response::SharedPtr response) {
+          configure(*request, *response);
+        });
+    obstacle_srv_ = create_service<ObstaclePolicy>("/navigation/set_obstacle_policy",
+        [this](ObstaclePolicy::Request::ConstSharedPtr request, ObstaclePolicy::Response::SharedPtr response) {
+          std::string policy, id;
+          auto &result = response->result;
+          if (!mode_command::parse(request->parameters, "policy", {"avoid", "stop"},
+                                   policy, id, result.reason))
+            return;
+          if (state_ == NavigationState::RUNNING)
+          {
+            result.reason = "quiesce navigation before changing obstacle policy";
+            return;
+          }
+          obstacle_policy_ = policy == "avoid" ? Configure::Request::OBSTACLE_AVOID :
+                                                Configure::Request::OBSTACLE_STOP;
+          resetBlockage();
+          mode_command::publish(obstacle_pub_, "policy", policy, id);
+          result.successful = true;
+          result.reason = "obstacle policy applied";
+        });
+    event_config_srv_ = create_service<EventConfig>("/local_planner/enable_event_replanning",
+        [this](EventConfig::Request::ConstSharedPtr request, EventConfig::Response::SharedPtr response) {
+          auto &result = response->results.emplace_back();
+          try
+          {
+            configureEvent(*request);
+            result.successful = true;
+          }
+          catch (const std::exception &error)
+          {
+            result.reason = error.what();
+          }
+        });
+    clear_client_ = create_client<ClearLocal>("/clear_local");
+    abort_client_ = create_client<NavigationTask>("/multi_map_nav/abort_navigation");
+    quiesce_srv_ = create_service<NavigationTask>("/local_planner/quiesce",
+        [this](NavigationTask::Request::ConstSharedPtr request, NavigationTask::Response::SharedPtr response) {
+          handoff(request->task_id, false, *response);
+        });
+    finish_srv_ = create_service<NavigationTask>("/local_planner/finish",
+        [this](NavigationTask::Request::ConstSharedPtr request, NavigationTask::Response::SharedPtr response) {
+          handoff(request->task_id, true, *response);
+        });
+  }
+
+  void configure(const Configure::Request &request, Configure::Response &response)
+  {
+    if (request.arrival_mode != "precise" && request.arrival_mode != "coarse" &&
+        request.arrival_mode != "position_only")
+      response.message = "invalid arrival_mode";
+    else if (!std::isfinite(request.terminal_xy_tolerance) || request.terminal_xy_tolerance < 0 ||
+             !std::isfinite(request.terminal_yaw_tolerance) || request.terminal_yaw_tolerance < 0 ||
+             !std::isfinite(request.speed_limit_mps) || request.speed_limit_mps < 0 ||
+             (!request.terminal_pose.header.frame_id.empty() && !worldFromBody(request.terminal_pose.pose)))
+      response.message = "invalid segment tolerances, speed limit or terminal pose";
+    else if (request.task_id < config_.task_id)
+      response.message = "stale task_id";
+    else if (request.task_id == config_.task_id && request.segment_id < config_.segment_id)
+      response.message = "stale segment_id";
+    else if (request.task_id != config_.task_id && !request.reset_task_state)
+      response.message = "new task requires reset_task_state=true";
+    else
+    {
+      const bool same_segment = configured_ && request.task_id == config_.task_id &&
+                                request.segment_id == config_.segment_id;
+      if (same_segment && (request.arrival_mode != config_.arrival_mode ||
+          request.terminal_xy_tolerance != config_.terminal_xy_tolerance ||
+          request.terminal_yaw_tolerance != config_.terminal_yaw_tolerance ||
+          request.speed_limit_mps != config_.speed_limit_mps ||
+          request.terminal_pose.header.frame_id != config_.terminal_pose.header.frame_id ||
+          request.terminal_pose.pose != config_.terminal_pose.pose))
+      {
+        response.message = "conflicting configuration for existing segment_id";
+        return;
+      }
+      if (!same_segment)
+        resetRoute(NavigationState::IDLE);
+      config_ = request;
+      configured_ = true;
+      quiesced_ = false;
+      response.success = true;
+      response.message = "local navigation segment configured";
+    }
+  }
+
+  void configureEvent(const EventConfig::Request &request)
+  {
+    std::map<std::string, rclcpp::Parameter> parameters;
+    for (const auto &message : request.parameters)
+      if (!parameters.emplace(message.name, rclcpp::Parameter::from_parameter_msg(message)).second)
+        throw std::invalid_argument("duplicate event configuration field");
+    if (parameters.count("blockage_confirm_sec"))
+      throw std::invalid_argument("terrain observation replanning is unavailable");
+    if (parameters.size() != 6)
+      throw std::invalid_argument("invalid event configuration fields");
+    const auto task = parameters.at("task_id").as_int();
+    const auto segment = parameters.at("segment_id").as_int();
+    const auto session = parameters.at("session_id").as_string();
+    const double timeout = parameters.at("wait_timeout").as_double();
+    const double deviation = parameters.at("deviation_distance").as_double();
+    const double confirm = parameters.at("deviation_confirm_time").as_double();
+    if (!configured_ || quiesced_ || state_ != NavigationState::IDLE ||
+        task <= 0 || segment <= 0 || static_cast<std::uint64_t>(task) != config_.task_id ||
+        static_cast<std::uint64_t>(segment) != config_.segment_id || session.empty())
+      throw std::invalid_argument("stale, inactive or already running segment");
+    for (const double value : {timeout, deviation, confirm})
+      if (!std::isfinite(value) || value <= 0.0)
+        throw std::invalid_argument("invalid event configuration threshold");
+
+    event_path_ = {};
+    event_session_ = session;
+    event_timeout_ = timeout;
+    event_deviation_distance_ = deviation;
+    event_deviation_confirm_ = confirm;
+    event_wait_since_ = Clock::now();
+    event_wait_revision_.reset();
+    event_wait_block_ = MotionBlock::NONE;
+    event_deviation_since_.reset();
+  }
+
+  void handoff(std::uint64_t task, bool finish, NavigationTask::Response &response)
+  {
+    if (task < config_.task_id)
+    {
+      response.success = true;
+      response.message = "old task no longer owns local planner";
+      return;
+    }
+    if (finish && (task != config_.task_id || quiesced_))
+    {
+      response.message = "normal completion is stale or superseded by stop/preemption";
+      return;
+    }
+    quiesced_ = true;
+    resetRoute(finish ? NavigationState::SUCCEEDED : NavigationState::FAILED);
+    response.success = true;
+    response.message = "local planner stopped";
+  }
+
+  void publishNavigationState()
+  {
+    UInt8 message;
+    message.data = state_ == NavigationState::IDLE ? 0 : state_ == NavigationState::RUNNING ? 1 : 2;
+    nav_state_pub_->publish(message);
+  }
+
+  void setState(NavigationState state)
+  {
+    if (state != state_)
+    {
+      state_ = state;
+      publishNavigationState();
+    }
+  }
+
+  void publishStop()
+  {
+    Path stopped;
+    stopped.header.stamp = now();
+    stopped.header.frame_id = body_frame_;
+    path_pub_->publish(stopped);
+  }
+
+  void resetBlockage()
+  {
+    monitor_.reset();
+    blocked_since_.reset();
+  }
+
+  void resetRoute(NavigationState state)
+  {
+    global_path_.reset();
+    event_path_ = {};
+    event_session_.clear();
+    event_wait_since_.reset();
+    event_wait_revision_.reset();
+    event_wait_block_ = MotionBlock::NONE;
+    event_deviation_since_.reset();
+    adapted_path_.reset();
+    global_reference_ = {};
+    event_reference_ = {};
+    planner_->resetTrajectories();
+    resetBlockage();
+    failed_at_.reset();
+    clear_requested_ = abort_requested_ = false;
+    setState(state);
+    publishStop();
+  }
+
+  void resetEnvironment(std::int64_t stamp)
+  {
+    terrain_reset_stamp_ = stamp;
+    pending_cloud_.reset();
+    terrain_.reset();
+    map_->reset();
+    planner_->resetTrajectories();
+    event_deviation_since_.reset();
+    resetBlockage();
+    publishStop();
+  }
+
+  bool localizationAllowed(std::int64_t stamp, Clock::time_point tick) const
+  {
+    if (!health_received_)
+      return !require_health_ && !health_invalid_;
+    return !health_invalid_ && (health_.report.mode == 1 || health_.report.mode == 2) &&
+        (!require_health_ || (fresh(*health_received_, tick, health_timeout_) &&
+         stamp * 1e-9 - health_.report.stamp <= health_timeout_ &&
+         stamp * 1e-9 - health_.report.stamp >= -0.05));
+  }
+
+  void observeHealth(const Health &message)
+  {
+    const auto stamp = now().nanoseconds();
+    const auto tick = Clock::now();
+    const bool was_allowed = localizationAllowed(stamp, tick);
+    const auto receipt = health_.observe(message, stamp * 1e-9, health_timeout_);
+    if (receipt == HealthReceipt::IGNORED)
+      return;
+    health_invalid_ = receipt == HealthReceipt::INVALID;
+    if (health_invalid_)
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "Invalid localization health: %s",
+                           health_.error.c_str());
+    else
+      health_received_ = tick;
+
+    const bool allowed = localizationAllowed(stamp, tick);
+    if (health_.restarted || !allowed || !was_allowed)
+      resetEnvironment(stamp);
+    localization_blocked_ = !allowed;
   }
 
   void observeOdometry(const Odom &message)
@@ -200,7 +529,8 @@ private:
       return;
     const auto cloud = std::exchange(pending_cloud_, {});
     const auto stamp = stampOf(cloud->header);
-    if (!fresh(stamp, now_stamp, terrain_timeout_) || !fresh(cloud_received_, tick, terrain_timeout_) ||
+    if (stamp <= terrain_reset_stamp_ || !fresh(stamp, now_stamp, terrain_timeout_) ||
+        !fresh(cloud_received_, tick, terrain_timeout_) ||
         (terrain_ && stamp <= terrain_->stamp))
       return;
 
@@ -285,19 +615,212 @@ private:
         fresh(terrain_->received, Clock::now(), terrain_timeout_);
   }
 
+  bool eventOwned() const
+  {
+    return !configured_ || event_path_.ownedBy(config_.task_id, config_.segment_id);
+  }
+
+  void publishReplan(const std::string &reason)
+  {
+    Status message;
+    message.name = "local_planner_replanning";
+    message.message = reason;
+    message.values.emplace_back().set__key("task_id").set__value(std::to_string(config_.task_id));
+    message.values.emplace_back().set__key("segment_id").set__value(std::to_string(config_.segment_id));
+    message.values.emplace_back().set__key("revision").set__value(
+        std::to_string(eventOwned() ? event_path_.revision() : 0));
+    message.values.emplace_back().set__key("session_id").set__value(
+        eventOwned() ? event_path_.session() : event_session_);
+    message.values.emplace_back().set__key("observation_stamp_ns").set__value("0");
+    replan_pub_->publish(message);
+  }
+
+  void waitForEventReplan(Clock::time_point tick, const std::string &reason)
+  {
+    if (event_session_.empty())
+      return;
+    event_wait_reason_ = reason;
+    event_wait_block_ = reason == "blocked" ? block_reason_ : MotionBlock::NONE;
+    event_wait_revision_ = event_path_.revision();
+    event_wait_since_ = tick;
+    next_event_request_ = tick + std::chrono::milliseconds(200);
+  }
+
+  void publishBlockage(MotionBlock block)
+  {
+    Status message;
+    message.name = "local_planner/motion_block_state";
+    message.level = Status::WARN;
+    message.message = block == MotionBlock::NO_PATH ? "no_path" : "low_motion";
+    message.values.emplace_back().set__key("task_id").set__value(std::to_string(config_.task_id));
+    message.values.emplace_back().set__key("segment_id").set__value(std::to_string(config_.segment_id));
+    motion_block_pub_->publish(message);
+  }
+
+  void observeMotion(Clock::time_point tick, const OdometrySample &odom, bool found)
+  {
+    if (!monitor_enabled_ || !configured_ || config_.task_id == 0)
+      return;
+    const double time = seconds(tick);
+    const auto &position = odom.world_from_body.translation();
+    const auto block = monitor_.observe(time, position.x(), position.y(), found);
+    if (block == MotionBlock::NONE)
+    {
+      blocked_since_.reset();
+      return;
+    }
+    if (!blocked_since_ || block != block_reason_)
+    {
+      blocked_since_ = time;
+      block_reason_ = block;
+      if (block == MotionBlock::NO_PATH)
+        publishBlockage(block);
+      publishReplan("blocked");
+      waitForEventReplan(tick, "blocked");
+    }
+    if (time - *blocked_since_ >= escalation_delay_)
+      failNavigation(tick, block);
+  }
+
+  void failNavigation(Clock::time_point tick, MotionBlock reason)
+  {
+    failed_at_ = tick;
+    block_reason_ = reason;
+    setState(NavigationState::FAILED);
+    if (reason == MotionBlock::LOW_MOTION)
+      next_motion_report_ = tick;
+  }
+
+  void requestRecovery(Clock::time_point tick)
+  {
+    if (!failed_at_)
+      return;
+    if (block_reason_ == MotionBlock::LOW_MOTION && tick >= next_motion_report_)
+    {
+      publishBlockage(block_reason_);
+      next_motion_report_ = tick + std::chrono::seconds(1);
+    }
+    // Bound pending requests if a server disappears before answering.
+    clear_client_->prune_requests_older_than(std::chrono::system_clock::now() - std::chrono::seconds(5));
+    abort_client_->prune_requests_older_than(std::chrono::system_clock::now() - std::chrono::seconds(5));
+    if (clear_enabled_ && !clear_requested_ && clear_client_->service_is_ready())
+    {
+      auto request = std::make_shared<ClearLocal::Request>();
+      request->data = true;
+      clear_client_->async_send_request(request);
+      clear_requested_ = true;
+    }
+    if (abort_enabled_ && config_.task_id != 0 && !abort_requested_ &&
+        tick - *failed_at_ >= std::chrono::seconds(1) && abort_client_->service_is_ready())
+    {
+      auto request = std::make_shared<NavigationTask::Request>();
+      request->task_id = config_.task_id;
+      abort_client_->async_send_request(request);
+      abort_requested_ = true;
+    }
+  }
+
+  Path followReference(const Header &header, const ReferencePath &reference,
+                       const Eigen::Isometry3d &planning_from_world)
+  {
+    Path output;
+    output.header = header;
+    std::vector<Vec3> points{Vec3::Zero()};
+    for (const auto &world_point : reference.corridor(horizon_))
+    {
+      Vec3 point = planning_from_world * world_point;
+      point.z() = 0.0;
+      if (point.norm() >= usable_radius_ || !map_->isSegmentFree(points.back(), point))
+        return output;
+      if ((point - points.back()).norm() > 1e-8)
+        points.push_back(point);
+    }
+    if (points.size() < 2)
+      return output;
+    for (std::size_t i = 1; i < points.size(); ++i)
+    {
+      const Vec3 delta = points[i] - points[i - 1];
+      const auto count = static_cast<std::size_t>(std::ceil(delta.norm() / path_spacing_));
+      const double yaw = std::atan2(delta.y(), delta.x());
+      for (std::size_t j = i == 1 ? 0 : 1; j <= count; ++j)
+      {
+        const Vec3 point = points[i - 1] + (static_cast<double>(j) / count) * delta;
+        auto &pose = output.poses.emplace_back();
+        pose.header = header;
+        pose.pose.position = makePoint(header, point).point;
+        pose.pose.orientation.z = std::sin(yaw / 2);
+        pose.pose.orientation.w = std::cos(yaw / 2);
+      }
+    }
+    return output;
+  }
+
+  bool eventReady(Clock::time_point tick, const Path::ConstSharedPtr &leased_path)
+  {
+    if (event_session_.empty())
+      return true;
+    if (leased_path && (!event_wait_revision_ || event_path_.revision() > *event_wait_revision_))
+    {
+      event_wait_since_.reset();
+      event_wait_revision_.reset();
+      event_wait_block_ = MotionBlock::NONE;
+      return true;
+    }
+    if (!event_wait_since_)
+      event_wait_since_ = tick;
+    if (event_wait_revision_ && event_path_.revision() == *event_wait_revision_ &&
+        tick >= next_event_request_)
+    {
+      publishReplan(event_wait_reason_);
+      next_event_request_ = tick + std::chrono::milliseconds(200);
+    }
+    if (tick - *event_wait_since_ >= std::chrono::duration<double>(event_timeout_))
+    {
+      if (event_wait_block_ == MotionBlock::NONE)
+        publishBlockage(MotionBlock::NO_PATH);
+      failNavigation(tick, event_wait_block_ == MotionBlock::LOW_MOTION ?
+                     MotionBlock::LOW_MOTION : MotionBlock::NO_PATH);
+    }
+    resetBlockage();
+    return false;
+  }
+
   Path planCycle(const std_msgs::msg::Header &header, Clock::time_point tick)
   {
     Path output;
     output.header = header;
     const auto stamp = stampOf(header);
+    if (!localizationAllowed(stamp, tick))
+    {
+      if (!localization_blocked_)
+        resetEnvironment(stamp);
+      localization_blocked_ = true;
+      return output;
+    }
+    localization_blocked_ = false;
+    if (guard_.shouldStop(seconds(tick)) || quiesced_)
+    {
+      resetBlockage();
+      return output;
+    }
+    if (state_ == NavigationState::FAILED || (configured_ && state_ == NavigationState::SUCCEEDED))
+    {
+      requestRecovery(tick);
+      return output;
+    }
     if (odometry_.empty())
       return output;
     const auto &odom = odometry_.back();
     if (!fresh(odom.stamp, stamp, odom_timeout_) || !fresh(odom.received, tick, odom_timeout_))
+    {
+      resetBlockage();
       return output;
+    }
 
     updateTerrain(odom, stamp, tick);
-    const auto leased_path = event_path_.usable(tick, lease_timeout_);
+    const auto leased_path = eventOwned() ? event_path_.usable(tick, lease_timeout_) : nullptr;
+    if (!eventReady(tick, leased_path))
+      return output;
     if (odom.world_frame != adapted_frame_)
     {
       global_reference_ = {};
@@ -312,17 +835,78 @@ private:
       reference.update(active_path ? *active_path : Path{}, odom.world_frame);
       adapted_path_ = active_path;
     }
-    const auto target = reference.select(odom.world_from_body.translation(), horizon_, goal_tolerance_);
-    if (!target || target->reached || !terrainFresh(odom))
+    const double tolerance = configured_ ? config_.terminal_xy_tolerance : goal_tolerance_;
+    const auto target = reference.select(odom.world_from_body.translation(), horizon_, tolerance);
+    if (!target)
+    {
+      resetBlockage();
+      setState(NavigationState::IDLE);
       return output;
+    }
+    auto terminal = active_path->poses.back();
+    if (configured_ && config_.terminal_pose.header.frame_id == odom.world_frame)
+      terminal = config_.terminal_pose;
+    if (terminal.header.frame_id.empty())
+      terminal.header.frame_id = odom.world_frame;
+    const auto terminal_transform = worldFromBody(terminal.pose);
+    if (terminal.header.frame_id != odom.world_frame || !terminal_transform)
+    {
+      resetBlockage();
+      return output;
+    }
+    if (state_ != NavigationState::SUCCEEDED)
+      setState(NavigationState::RUNNING);
+    goal_state_pub_->publish(String().set__data(encodeGoalState(
+        {config_.task_id, config_.segment_id, terminal, target->final_approach})));
+    if (!terrainFresh(odom))
+    {
+      resetBlockage();
+      return output;
+    }
+    if (!event_session_.empty() && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID &&
+        reference.distanceTo(odom.world_from_body.translation()) > event_deviation_distance_)
+    {
+      if (!event_deviation_since_)
+        event_deviation_since_ = tick;
+      if (tick - *event_deviation_since_ >= std::chrono::duration<double>(event_deviation_confirm_))
+      {
+        publishReplan("deviation");
+        waitForEventReplan(tick, "deviation");
+        event_deviation_since_.reset();
+        return output;
+      }
+    }
+    else
+      event_deviation_since_.reset();
 
+    const bool at_terminal = target->final_approach &&
+        (terminal_transform->translation() - odom.world_from_body.translation()).head<2>().norm() <= tolerance;
+    bool aligning_yaw = false;
+    if (at_terminal)
+    {
+      const double yaw_error = std::remainder(yawOf(*terminal_transform) - yawOf(odom.world_from_body),
+                                              2.0 * std::acos(-1.0));
+      aligning_yaw = configured_ && config_.arrival_mode != "position_only" &&
+                     std::abs(yaw_error) > config_.terminal_yaw_tolerance;
+      if (!aligning_yaw)
+      {
+        resetBlockage();
+        setState(NavigationState::SUCCEEDED);
+        return output;
+      }
+    }
+
+    setState(NavigationState::RUNNING);
     const Eigen::Isometry3d world_from_planning = worldFromLevelBody(odom.world_from_body);
     const Eigen::Isometry3d planning_from_world = world_from_planning.inverse();
     Vec3 goal = planning_from_world * target->position;
     goal.z() = 0.0;
     const double distance = goal.norm();
-    if (!std::isfinite(distance) || distance < 1e-8)
+    if (!std::isfinite(distance) || (distance < 1e-8 && !aligning_yaw))
+    {
+      observeMotion(tick, odom, false);
       return output;
+    }
     // When recovering far from a route, keep the connector inside observed terrain.
     if (distance > horizon_)
       goal *= horizon_ / distance;
@@ -341,35 +925,68 @@ private:
     map_->reset();
     map_->insertPointCloud(occupied);
 
-    Vec3 velocity = planning_from_world.linear() * odom.world_from_body.linear() * odom.body_velocity;
-    velocity.z() = 0.0;
-    if (!velocity.allFinite() || velocity.norm() > max_velocity_)
-      velocity.setZero();
-    const Vec3 start = Vec3::Zero();
-    const auto sample = [&]() {
-      auto candidate = sampleBodyPath(planner_->localTrajectory().position,
-                                      Eigen::Isometry3d::Identity(), header, path_spacing_);
-      Vec3 last = start;
-      for (const auto &pose : candidate.poses)
+    if (aligning_yaw)
+    {
+      resetBlockage();
+      if (map_->isSegmentFree(Vec3::Zero(), Vec3::Zero()))
       {
-        const Vec3 point = positionOf(pose.pose.position);
-        // Downstream consumers join samples with straight segments.
-        if (point.norm() >= usable_radius_ || !map_->isSegmentFree(last, point))
-          return output;
-        last = point;
+        auto &pose = output.poses.emplace_back();
+        pose.header = header;
+        pose.pose.orientation.w = 1.0;
       }
-      return candidate.poses.size() > 1 ? candidate : output;
-    };
-    if (planner_->reboundReplan(start, velocity, Vec3::Zero(), goal, Vec3::Zero()))
-      output = sample();
-    if (output.poses.empty() && planner_->planGlobalTraj(start, goal) &&
-        planner_->reboundReplanFromGlobal())
-      output = sample();
+    }
+    else if (obstacle_policy_ == Configure::Request::OBSTACLE_STOP)
+    {
+      output = followReference(header, reference, planning_from_world);
+    }
+    else
+    {
+      Vec3 velocity = planning_from_world.linear() * odom.world_from_body.linear() * odom.body_velocity;
+      velocity.z() = 0.0;
+      if (!velocity.allFinite() || velocity.norm() > max_velocity_)
+        velocity.setZero();
+      const Vec3 start = Vec3::Zero();
+      const auto sample = [&]() {
+        auto candidate = sampleBodyPath(planner_->localTrajectory().position,
+                                        Eigen::Isometry3d::Identity(), header, path_spacing_);
+        Vec3 last = start;
+        for (const auto &pose : candidate.poses)
+        {
+          const Vec3 point = positionOf(pose.pose.position);
+          // Downstream consumers join samples with straight segments.
+          if (point.norm() >= usable_radius_ || !map_->isSegmentFree(last, point))
+            return output;
+          last = point;
+        }
+        return candidate.poses.size() > 1 ? candidate : output;
+      };
+      if (planner_->reboundReplan(start, velocity, Vec3::Zero(), goal, Vec3::Zero()))
+        output = sample();
+      if (output.poses.empty() && planner_->planGlobalTraj(start, goal) &&
+          planner_->reboundReplanFromGlobal())
+        output = sample();
+    }
 
-    if (!terrainFresh(odom) || !fresh(odom.stamp, now().nanoseconds(), odom_timeout_) ||
-        !fresh(odom.received, Clock::now(), odom_timeout_) ||
-        (leased_path && !event_path_.usable(Clock::now(), lease_timeout_)))
+    const auto finished = Clock::now();
+    const auto finished_stamp = now().nanoseconds();
+    if (!terrainFresh(odom) || !fresh(odom.stamp, finished_stamp, odom_timeout_) ||
+        !fresh(odom.received, finished, odom_timeout_) ||
+        !localizationAllowed(finished_stamp, finished) || guard_.shouldStop(seconds(finished)) ||
+        (leased_path && !event_path_.usable(finished, lease_timeout_)))
+    {
+      resetBlockage();
       output.poses.clear();
+    }
+    else if (aligning_yaw || obstacle_policy_ == Configure::Request::OBSTACLE_STOP)
+    {
+      resetBlockage();
+    }
+    else
+    {
+      observeMotion(tick, odom, !output.poses.empty());
+      if (state_ == NavigationState::FAILED || event_wait_revision_)
+        output.poses.clear();
+    }
     RCLCPP_DEBUG(get_logger(), "Planning cycle %.3f ms (%zu poses)",
                  std::chrono::duration<double, std::milli>(Clock::now() - tick).count(),
                  output.poses.size());
@@ -389,6 +1006,8 @@ private:
     catch (const std::exception &error)
     {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "Planning failed: %s", error.what());
+      if (state_ == NavigationState::RUNNING && !odometry_.empty())
+        observeMotion(tick, odometry_.back(), false);
       Path stopped;
       stopped.header = header;
       path_pub_->publish(stopped);
@@ -409,6 +1028,47 @@ private:
   Path::ConstSharedPtr global_path_, adapted_path_;
   std::string adapted_frame_;
   ReferencePath global_reference_, event_reference_;
+
+  bool require_health_, health_invalid_{false}, localization_blocked_{false};
+  double health_timeout_;
+  HealthReceiver health_;
+  std::optional<Clock::time_point> health_received_;
+  std::int64_t terrain_reset_stamp_{0};
+  DynamicSafetyGate guard_;
+  bool guard_requests_stop_;
+  std::optional<std::int32_t> gait_;
+
+  Configure::Request config_;
+  bool configured_{false}, quiesced_{false};
+  std::uint8_t obstacle_policy_{Configure::Request::OBSTACLE_AVOID};
+  NavigationState state_{NavigationState::IDLE};
+  MotionBlockMonitor monitor_;
+  MotionBlock block_reason_{MotionBlock::NONE};
+  bool monitor_enabled_, clear_enabled_, abort_enabled_;
+  double escalation_delay_;
+  std::optional<double> blocked_since_;
+  std::optional<Clock::time_point> failed_at_;
+  bool clear_requested_{false}, abort_requested_{false};
+
+  rclcpp::Subscription<Health>::SharedPtr health_sub_;
+  rclcpp::Subscription<Header>::SharedPtr reset_sub_;
+  rclcpp::Subscription<Bool>::SharedPtr guard_sub_;
+  rclcpp::Subscription<Gait>::SharedPtr gait_sub_;
+  rclcpp::Publisher<String>::SharedPtr goal_state_pub_, obstacle_pub_;
+  rclcpp::Publisher<UInt8>::SharedPtr nav_state_pub_;
+  rclcpp::Publisher<Status>::SharedPtr motion_block_pub_, replan_pub_;
+  std::string event_session_, event_wait_reason_;
+  double event_timeout_{0.0}, event_deviation_distance_{0.0}, event_deviation_confirm_{0.0};
+  std::optional<Clock::time_point> event_wait_since_, event_deviation_since_;
+  std::optional<std::int64_t> event_wait_revision_;
+  Clock::time_point next_event_request_{}, next_motion_report_{};
+  MotionBlock event_wait_block_{MotionBlock::NONE};
+  rclcpp::Service<EventConfig>::SharedPtr event_config_srv_;
+  rclcpp::Service<Configure>::SharedPtr configure_srv_;
+  rclcpp::Service<ObstaclePolicy>::SharedPtr obstacle_srv_;
+  rclcpp::Service<NavigationTask>::SharedPtr finish_srv_, quiesce_srv_;
+  rclcpp::Client<ClearLocal>::SharedPtr clear_client_;
+  rclcpp::Client<NavigationTask>::SharedPtr abort_client_;
 
   rclcpp::Subscription<Odom>::SharedPtr odom_sub_;
   rclcpp::Subscription<Cloud>::SharedPtr terrain_sub_;

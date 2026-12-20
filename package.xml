@@ -16,6 +16,10 @@
   <depend>nav_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
+  <depend>example_interfaces</depend>
+  <depend>inspection_interfaces</depend>
+  <depend>rcl_interfaces</depend>
+  <depend>nlohmann_json</depend>
 
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>

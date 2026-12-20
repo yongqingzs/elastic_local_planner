@@ -10,6 +10,10 @@ find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(example_interfaces REQUIRED)
+find_package(inspection_interfaces REQUIRED)
+find_package(rcl_interfaces REQUIRED)
+find_package(nlohmann_json REQUIRED)
 
 add_library(bspline_local_planner_core STATIC
   src/core/bspline_opt/bspline_optimizer.cpp
@@ -47,8 +51,10 @@ ament_target_dependencies(bspline_local_planner_path_adapter PUBLIC
 
 add_executable(bspline_local_planner_node src/node/planner_node.cpp)
 set_target_properties(bspline_local_planner_node PROPERTIES CXX_EXTENSIONS OFF)
-target_link_libraries(bspline_local_planner_node bspline_local_planner_path_adapter)
-ament_target_dependencies(bspline_local_planner_node rclcpp)
+target_link_libraries(bspline_local_planner_node
+  bspline_local_planner_path_adapter nlohmann_json::nlohmann_json)
+ament_target_dependencies(bspline_local_planner_node
+  rclcpp example_interfaces inspection_interfaces rcl_interfaces)
 
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})

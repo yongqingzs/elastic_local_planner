@@ -46,6 +46,7 @@ struct LocalTarget
   Eigen::Vector3d position;
   double closest_arc;
   bool reached;
+  bool final_approach;
 };
 
 class ReferencePath
@@ -55,6 +56,8 @@ public:
   bool update(const nav_msgs::msg::Path &path, const std::string &world_frame);
   std::optional<LocalTarget> select(const Eigen::Vector3d &position, double horizon,
                                     double goal_tolerance);
+  double distanceTo(const Eigen::Vector3d &position) const;
+  std::vector<Eigen::Vector3d> corridor(double horizon) const;
 
 private:
   std::vector<Eigen::Vector3d> points_;

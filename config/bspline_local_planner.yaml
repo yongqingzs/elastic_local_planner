@@ -31,3 +31,25 @@ bspline_local_planner_node:
     max_velocity: 1.0       # m/s
     max_acceleration: 2.0   # m/s^2
     optimization_iterations: 40  # Per optimizer invocation.
+
+    # Valid health modes are 1 and 2. Offline use may disable the heartbeat
+    # requirement. Explicit invalid or disallowed reports always stop motion.
+    localization_health_enabled: true
+    localization_health_timeout: 0.2
+
+    # The deployed guard publishes true to request a stop. An allow_motion
+    # topic reverses polarity (set dynamic_safety_guard_true_means_stop to false).
+    dynamic_safety_guard_enabled: false
+    dynamic_safety_guard_topic: /intent_safety_guard/stop_request
+    dynamic_safety_guard_timeout: 0.5
+    dynamic_safety_guard_fail_closed: false
+
+    # Monitor configured segments and allow time for a replan before failing.
+    motion_block_enabled: true
+    motion_block_startup_grace: 2.0
+    motion_block_no_path_timeout: 3.0
+    motion_block_progress_timeout: 8.0
+    motion_block_progress_distance: 0.10  # meters
+    motion_block_escalation_delay: 2.0
+    motion_block_clear_enabled: false
+    motion_block_abort_enabled: false

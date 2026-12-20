@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections import deque
+import json
 import math
 from pathlib import Path as FilePath
 import re
@@ -9,16 +10,21 @@ import time
 import unittest
 
 from ament_index_python.packages import get_package_share_directory
-from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+from example_interfaces.srv import SetBool
 from geometry_msgs.msg import PointStamped, PoseStamped
+from inspection_interfaces.srv import LocalPlannerConfigure, NavigationTask
 from launch import LaunchDescription
 from launch_testing.actions import ReadyToTest
 import launch_testing
 from launch_ros.actions import Node
 from nav_msgs.msg import Odometry, Path
 import rclpy
-from rclpy.qos import qos_profile_sensor_data
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters, SetParametersAtomically
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2, PointField
+from std_msgs.msg import Bool, Header, String, UInt8
 
 
 def generate_test_description():
@@ -26,7 +32,20 @@ def generate_test_description():
     planner = Node(
         package='bspline_local_planner',
         executable='bspline_local_planner_node',
-        parameters=[str(params / 'config' / 'bspline_local_planner.yaml')],
+        parameters=[str(params / 'config' / 'bspline_local_planner.yaml'), {
+            'localization_health_enabled': True,
+            'localization_health_timeout': 0.45,
+            'terrain_timeout': 1.5,
+            'dynamic_safety_guard_enabled': True,
+            'dynamic_safety_guard_topic': '/intent_safety_guard/allow_motion',
+            'dynamic_safety_guard_fail_closed': True,
+            'motion_block_startup_grace': 0.15,
+            'motion_block_no_path_timeout': 0.35,
+            'motion_block_progress_timeout': 3.0,
+            'motion_block_escalation_delay': 0.4,
+            'motion_block_clear_enabled': True,
+            'motion_block_abort_enabled': True,
+        }],
         arguments=['--ros-args', '--log-level', 'bspline_local_planner_node:=debug'],
         output='screen',
     )
@@ -51,6 +70,25 @@ class TestPlannerNode(unittest.TestCase):
         self.plan = self.node.create_publisher(Path, '/plan', 5)
         self.event_plan = self.node.create_publisher(Path, '/multi_map_nav/event_plan', 5)
         self.lease = self.node.create_publisher(DiagnosticStatus, '/multi_map_nav/event_path_lease', 5)
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.health = self.node.create_publisher(DiagnosticArray, '/localization_health', 1)
+        self.reset = self.node.create_publisher(Header, '/localization_reset', latched)
+        self.guard = self.node.create_publisher(Bool, '/intent_safety_guard/allow_motion', 1)
+        self.states = []
+        self.goal_states = []
+        self.blocks = []
+        self.replans = []
+        self.node.create_subscription(UInt8, '/local_planner/navigation_state',
+                                      lambda msg: self.states.append(msg.data), latched)
+        self.node.create_subscription(String, '/local_planner/goal_state',
+                                      lambda msg: self.goal_states.append(json.loads(msg.data)), latched)
+        self.node.create_subscription(DiagnosticStatus, '/local_planner/motion_block_state',
+                                      self.blocks.append, 10)
+        self.node.create_subscription(DiagnosticStatus, '/local_planner/replan_request',
+                                      self.replans.append, 10)
+        self.sequence = 0
+        self.health_mode = 1
+        self.allow_motion = True
         self.paths = deque(maxlen=32)
         self.goals = deque(maxlen=32)
         self.body_goals = deque(maxlen=32)
@@ -62,6 +100,15 @@ class TestPlannerNode(unittest.TestCase):
 
     def publish_inputs(self, points, at_goal=False):
         stamp = self.node.get_clock().now().to_msg()
+        if self.health_mode is not None:
+            self.sequence += 1
+            values = {'schema_version': '1', 'mode': str(self.health_mode),
+                      'reason': 'fixture', 'source_instance': self._testMethodName,
+                      'sequence': str(self.sequence), 'state_id': '1'}
+            status = DiagnosticStatus(name='localization/navigation_health', values=[
+                KeyValue(key=key, value=value) for key, value in values.items()])
+            self.health.publish(DiagnosticArray(header=Header(stamp=stamp), status=[status]))
+        self.guard.publish(Bool(data=self.allow_motion))
         odom = Odometry()
         odom.header.stamp = stamp
         odom.header.frame_id = 'odom'
@@ -175,7 +222,147 @@ class TestPlannerNode(unittest.TestCase):
 
         self.wait_for_path(clear, self.make_path([]), stopped, min_delay=0.2)
         self.wait_for_path(clear, route, moving)
-        self.wait_for_path(None, route, stopped, min_delay=0.3)
+        self.wait_for_path(None, route, stopped, min_delay=1.5)
+
+    def call(self, service, name, request):
+        client = self.node.create_client(service, name)
+        self.addCleanup(self.node.destroy_client, client)
+        self.assertTrue(client.wait_for_service(timeout_sec=2.0))
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(self.node, future, timeout_sec=2.0)
+        self.assertTrue(future.done())
+        return future.result()
+
+    def configure_segment(self, segment, route):
+        request = LocalPlannerConfigure.Request(
+            task_id=9, segment_id=segment, reset_task_state=segment == 1,
+            arrival_mode='position_only', terminal_xy_tolerance=0.2,
+            terminal_pose=route.poses[-1])
+        response = self.call(LocalPlannerConfigure, '/local_planner/configure', request)
+        self.assertTrue(response.success, response.message)
+
+    def set_policy(self, policy):
+        request = SetParametersAtomically.Request(parameters=[
+            Parameter(name=name, value=ParameterValue(
+                type=ParameterType.PARAMETER_STRING, string_value=value))
+            for name, value in [('policy', policy), ('command_id', 'contract-' + policy)]
+        ])
+        response = self.call(SetParametersAtomically, '/navigation/set_obstacle_policy', request)
+        self.assertTrue(response.result.successful, response.result.reason)
+
+    def test_navigation_contract_and_recovery(self):
+        route = self.make_path([(10.0, 0.0), (10.0, 4.0)])
+        moving = lambda path: len(path.poses) > 2
+        stopped = lambda path: not path.poses
+        self.configure_segment(1, route)
+        self.wait_for_path([], route, moving)
+        self.assertIn(0, self.states)
+        self.assertIn(1, self.states)
+        goal = next(goal for goal in reversed(self.goal_states) if goal['task_id'] == 9)
+        self.assertEqual(goal['schema_version'], 1)
+        self.assertEqual(goal['segment_id'], 1)
+        self.assertEqual(goal['terminal_pose']['frame_id'], 'odom')
+        self.assertEqual(goal['terminal_pose']['position'], [10.0, 4.0, 0.0])
+        self.assertFalse(goal['final_approach'])
+
+        for mode in (3, 9, None):
+            self.health_mode = mode
+            self.wait_for_path([], route, stopped, min_delay=0.55 if mode is None else 0.15)
+            self.health_mode = 1
+            self.wait_for_path(None, route, stopped, min_delay=0.18)
+            self.wait_for_path([], route, moving)
+
+        self.reset.publish(Header(stamp=self.node.get_clock().now().to_msg()))
+        self.wait_for_path(None, route, stopped, min_delay=0.2)
+        self.wait_for_path([], route, moving)
+
+        self.allow_motion = False
+        self.wait_for_path([], route, stopped, min_delay=0.2)
+        self.allow_motion = True
+        self.wait_for_path([], route, moving)
+        self.wait_for_path([], route, stopped, at_goal=True, min_delay=0.2)
+        self.assertEqual(self.states[-1], 2)
+        self.assertTrue(self.goal_states[-1]['final_approach'])
+        self.assertFalse(self.blocks)
+
+        self.configure_segment(2, route)
+        self.set_policy('stop')
+        obstacle = [(1.45, 0.0, 0.0, 0.05)]
+        self.wait_for_path([], route, moving)
+        self.wait_for_path(obstacle, route, stopped, min_delay=0.2)
+        self.wait_for_path([], route, moving)
+        self.assertFalse(self.blocks)
+
+        self.configure_segment(3, route)
+        self.set_policy('avoid')
+        self.wait_for_path(obstacle, route, lambda path: moving(path) and
+                           max(abs(p.pose.position.y) for p in path.poses) > 0.55)
+
+        recovery = []
+
+        def clear(request, response):
+            recovery.append(('clear', request.data))
+            response.success = True
+            return response
+
+        def abort(request, response):
+            recovery.append(('abort', request.task_id))
+            response.success = True
+            return response
+
+        self.node.create_service(SetBool, '/clear_local', clear)
+        self.node.create_service(NavigationTask, '/multi_map_nav/abort_navigation', abort)
+        self.wait_for_path([(3.0, 0.0, 0.0, 0.05)], route,
+                           lambda path: stopped(path) and ('abort', 9) in recovery)
+        self.assertEqual(recovery, [('clear', True), ('abort', 9)])
+        self.assertEqual(self.states[-1], 2)
+        self.assertEqual(self.blocks[-1].message, 'no_path')
+        self.assertEqual(self.blocks[-1].level, DiagnosticStatus.WARN)
+        self.assertEqual(self.replans[-1].name, 'local_planner_replanning')
+        self.assertEqual(self.replans[-1].message, 'blocked')
+        self.assertEqual({field.key: field.value for field in self.replans[-1].values},
+                         {'task_id': '9', 'segment_id': '3', 'revision': '0',
+                          'session_id': '', 'observation_stamp_ns': '0'})
+
+        self.configure_segment(4, route)
+        fields = [
+            Parameter(name='task_id', value=ParameterValue(
+                type=ParameterType.PARAMETER_INTEGER, integer_value=9)),
+            Parameter(name='segment_id', value=ParameterValue(
+                type=ParameterType.PARAMETER_INTEGER, integer_value=4)),
+            Parameter(name='session_id', value=ParameterValue(
+                type=ParameterType.PARAMETER_STRING, string_value='event-contract')),
+            *[Parameter(name=name, value=ParameterValue(
+                type=ParameterType.PARAMETER_DOUBLE, double_value=value))
+              for name, value in [('wait_timeout', 4.0), ('deviation_distance', 1.0),
+                                  ('deviation_confirm_time', 0.2)]],
+        ]
+        response = self.call(SetParameters, '/local_planner/enable_event_replanning',
+                             SetParameters.Request(parameters=fields))
+        self.assertTrue(response.results[0].successful, response.results[0].reason)
+        self.wait_for_path([], route, stopped, min_delay=0.2)
+
+        def event(revision_route):
+            stamp = revision_route.header.stamp
+            lease = DiagnosticStatus(name='event_replanning', message='tracking')
+            lease.values = [KeyValue(key=key, value=value) for key, value in {
+                'task_id': '9', 'segment_id': '4', 'session_id': 'event-contract',
+                'revision': str(stamp.sec * 10**9 + stamp.nanosec),
+            }.items()]
+            return revision_route, lease
+
+        first_event = event(self.make_path([(10.0, 0.0), (10.0, 4.0)]))
+        self.wait_for_path([], route, moving, event=first_event)
+        self.wait_for_path([(3.0, 0.0, 0.0, 0.05)], route,
+                           lambda path: stopped(path) and len(self.replans) > 1,
+                           event=first_event)
+        self.wait_for_path([], route, stopped, min_delay=0.25, event=first_event)
+        next_event = event(self.make_path([(10.0, 0.0), (10.0, 4.0)]))
+        self.wait_for_path([], route, moving, event=next_event)
+        response = self.call(NavigationTask, '/local_planner/quiesce',
+                             NavigationTask.Request(task_id=9))
+        self.assertTrue(response.success, response.message)
+        self.wait_for_path([], route, stopped, min_delay=0.2, event=next_event)
 
 
 @launch_testing.post_shutdown_test()
