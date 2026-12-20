@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted for standalone use from the upstream ROS 1 planner.
+#include "bspline_local_planner/plan_env/local_grid_map.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+#include "bspline_local_planner/plan_env/raycast.h"
+
+namespace bspline_local_planner
+{
+
+LocalGridMap::LocalGridMap(const GridMapParameters &parameters)
+: parameters_(parameters)
+{
+  const auto &p = parameters_;
+  if (!p.min_bound.allFinite() || !p.max_bound.allFinite() ||
+      (p.max_bound.array() <= p.min_bound.array()).any() ||
+      !std::isfinite(p.resolution) || p.resolution <= 0 ||
+      !std::isfinite(p.robot_radius) || p.robot_radius < 0 ||
+      !std::isfinite(p.robot_min_height) || p.robot_min_height > 0 ||
+      !std::isfinite(p.robot_max_height) || p.robot_max_height < 0)
+    throw std::invalid_argument("Invalid voxel map bounds, resolution or robot dimensions");
+
+  const Eigen::Array3d cells = ((p.max_bound - p.min_bound) / p.resolution).array().ceil();
+  if (!cells.isFinite().all() || (cells < 1).any() ||
+      (cells >= std::numeric_limits<int>::max()).any())
+    throw std::invalid_argument("Invalid voxel map dimensions");
+  dimensions_ = cells.cast<int>();
+  std::size_t total = 1;
+  for (int axis = 0; axis < 3; ++axis)
+  {
+    if (inflation_counts_.max_size() / total < static_cast<std::size_t>(dimensions_[axis]))
+      throw std::length_error("Voxel map dimensions exceed storage limits");
+    total *= dimensions_[axis];
+  }
+  inflation_counts_.resize(total, 0);
+
+  const double radius_cells = p.robot_radius / p.resolution;
+  const double horizontal_extent = p.robot_radius > 0 ? std::ceil(radius_cells) + 1.0 : 0.0;
+  const int x_extent = std::min(horizontal_extent, static_cast<double>(dimensions_.x() - 1));
+  const int y_extent = std::min(horizontal_extent, static_cast<double>(dimensions_.y() - 1));
+  const int below = std::min(std::ceil(p.robot_max_height / p.resolution),
+                             static_cast<double>(dimensions_.z() - 1));
+  const int above = std::min(std::ceil(-p.robot_min_height / p.resolution),
+                             static_cast<double>(dimensions_.z() - 1));
+  // Use the minimum separation between the voxel footprints so inflation
+  // covers robot positions throughout a cell. In Z, reflect the robot extent
+  // about its reference position to get the range of colliding positions.
+  for (int x = -x_extent; x <= x_extent; ++x)
+    for (int y = -y_extent; y <= y_extent; ++y)
+      if (std::hypot(std::max(0, std::abs(x) - 1), std::max(0, std::abs(y) - 1)) <= radius_cells)
+        for (int z = -below; z <= above; ++z)
+          inflation_offsets_.emplace_back(x, y, z);
+}
+
+bool LocalGridMap::isInMap(const Eigen::Vector3d &position) const
+{
+  return position.allFinite() && (position.array() >= parameters_.min_bound.array()).all() &&
+         (position.array() < parameters_.max_bound.array()).all();
+}
+
+Eigen::Vector3i LocalGridMap::positionToIndex(const Eigen::Vector3d &position) const
+{
+  return (((position - parameters_.min_bound) / getResolution()).array().floor().cast<int>())
+      .matrix().cwiseMin(dimensions_ - Eigen::Vector3i::Ones());
+}
+
+Eigen::Vector3d LocalGridMap::indexToPosition(const Eigen::Vector3i &index) const
+{
+  const Eigen::Vector3d lower = parameters_.min_bound + index.cast<double>() * getResolution();
+  const Eigen::Vector3d upper = (lower.array() + getResolution()).matrix().cwiseMin(parameters_.max_bound);
+  return lower + (upper - lower) * 0.5;
+}
+
+bool LocalGridMap::isIndexInMap(const Eigen::Vector3i &index) const
+{
+  return (index.array() >= 0).all() && (index.array() < dimensions_.array()).all();
+}
+
+std::size_t LocalGridMap::address(const Eigen::Vector3i &index) const
+{
+  return (static_cast<std::size_t>(index.x()) * dimensions_.y() + index.y()) *
+         dimensions_.z() + index.z();
+}
+
+Eigen::Vector3i LocalGridMap::indexFromAddress(std::size_t cell) const
+{
+  const int z = cell % dimensions_.z();
+  cell /= dimensions_.z();
+  return {static_cast<int>(cell / dimensions_.y()), static_cast<int>(cell % dimensions_.y()), z};
+}
+
+int LocalGridMap::getOccupancy(const Eigen::Vector3d &position) const
+{
+  return isInMap(position) ? static_cast<int>(occupied_.count(address(positionToIndex(position)))) : -1;
+}
+
+int LocalGridMap::getInflateOccupancy(const Eigen::Vector3d &position) const
+{
+  return isInMap(position) ? inflation_counts_[address(positionToIndex(position))] != 0 : -1;
+}
+
+void LocalGridMap::setOccupied(const Eigen::Vector3i &index, bool occupied)
+{
+  const auto cell = address(index);
+  const bool changed = occupied ? occupied_.insert(cell).second : occupied_.erase(cell) != 0;
+  if (!changed)
+    return;
+
+  for (const auto &offset : inflation_offsets_)
+  {
+    // Check the offset before adding so indices remain representable.
+    if ((offset.array() < -index.array()).any() ||
+        (offset.array() >= (dimensions_ - index).array()).any())
+      continue;
+    auto &count = inflation_counts_[address(index + offset)];
+    if (occupied)
+      ++count;
+    else
+      --count;
+  }
+}
+
+void LocalGridMap::insertPointCloud(const std::vector<Eigen::Vector3d> &points,
+                                   std::optional<Eigen::Vector3d> sensor_origin)
+{
+  if (sensor_origin && !isInMap(*sensor_origin))
+    return;
+
+  // Clamp grid coordinates at the upper bound to account for rounding.
+  const Eigen::Vector3d grid_max = dimensions_.cast<double>().unaryExpr(
+      [](double bound) { return std::nextafter(bound, 0.0); });
+  const auto to_grid = [&](const Eigen::Vector3d &point) -> Eigen::Vector3d {
+    return ((point - parameters_.min_bound) / getResolution()).cwiseMin(grid_max);
+  };
+  const Eigen::Vector3d ray_start = sensor_origin ? to_grid(*sensor_origin) : Eigen::Vector3d::Zero();
+  std::unordered_set<std::size_t> hits, misses;
+  RayCaster ray;
+  for (const auto &point : points)
+  {
+    if (!isInMap(point))
+      continue;
+    hits.insert(address(positionToIndex(point)));
+    if (!sensor_origin)
+      continue;
+
+    ray.setInput(ray_start, to_grid(point));
+    Eigen::Vector3i voxel;
+    while (ray.step(voxel))
+    {
+      const auto cell = address(voxel);
+      if (occupied_.count(cell))
+        misses.insert(cell);
+    }
+  }
+
+  for (const auto cell : misses)
+    if (!hits.count(cell))
+      setOccupied(indexFromAddress(cell), false);
+  for (const auto cell : hits)
+    setOccupied(indexFromAddress(cell), true);
+}
+
+void LocalGridMap::reset()
+{
+  occupied_.clear();
+  std::fill(inflation_counts_.begin(), inflation_counts_.end(), 0);
+}
+
+double LocalGridMap::getSignedDistance(const Eigen::Vector3d &position) const
+{
+  const int occupancy = getOccupancy(position);
+  if (occupancy < 0)
+    return std::numeric_limits<double>::quiet_NaN();
+
+  auto squared_distance = [&](std::size_t cell) {
+    const Eigen::Vector3d lower = parameters_.min_bound + indexFromAddress(cell).cast<double>() * getResolution();
+    const Eigen::Vector3d upper = (lower.array() + getResolution()).matrix().cwiseMin(parameters_.max_bound);
+    return (lower - position).cwiseMax(position - upper).cwiseMax(0.0).squaredNorm();
+  };
+
+  double best = std::numeric_limits<double>::infinity();
+  if (occupancy == 0)
+  {
+    for (const auto cell : occupied_)
+      best = std::min(best, squared_distance(cell));
+    return std::sqrt(best);
+  }
+
+  for (std::size_t cell = 0; cell < inflation_counts_.size(); ++cell)
+    if (!occupied_.count(cell))
+      best = std::min(best, squared_distance(cell));
+  return -std::sqrt(best);
+}
+
+bool LocalGridMap::isBoxFree(const Eigen::Vector3d &lower, const Eigen::Vector3d &upper) const
+{
+  if (!isInMap(lower) || !isInMap(upper) || (lower.array() > upper.array()).any())
+    return false;
+
+  if (occupied_.empty())
+    return true;
+
+  const Eigen::Vector3i first = positionToIndex(lower);
+  const Eigen::Vector3i last = positionToIndex(upper);
+  for (int x = first.x(); x <= last.x(); ++x)
+    for (int y = first.y(); y <= last.y(); ++y)
+      for (int z = first.z(); z <= last.z(); ++z)
+        if (inflation_counts_[address({x, y, z})] != 0)
+          return false;
+  return true;
+}
+
+bool LocalGridMap::isSegmentFree(const Eigen::Vector3d &start, const Eigen::Vector3d &end) const
+{
+  return getInflateOccupancy(start) == 0 && getInflateOccupancy(end) == 0 &&
+         isSegmentFree(start, end, 0);
+}
+
+bool LocalGridMap::isSegmentFree(const Eigen::Vector3d &start, const Eigen::Vector3d &end, int depth) const
+{
+  if (isBoxFree(start.cwiseMin(end), start.cwiseMax(end)))
+    return true;
+  const Eigen::Vector3d middle = start + (end - start) * 0.5;
+  return depth < 24 && getInflateOccupancy(middle) == 0 &&
+      isSegmentFree(start, middle, depth + 1) && isSegmentFree(middle, end, depth + 1);
+}
+
+} // namespace bspline_local_planner

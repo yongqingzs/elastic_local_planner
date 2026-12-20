@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted for standalone use from the upstream ROS 1 planner.
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+
+#include "bspline_local_planner/bspline_opt/uniform_bspline.h"
+#include "bspline_local_planner/traj_utils/polynomial_traj.h"
+
+namespace bspline_local_planner
+{
+
+struct PlanParameters
+{
+  double max_velocity{1.0};
+  double max_acceleration{2.0};
+  double control_point_spacing{0.2};
+  bool search_3d{false};
+};
+
+struct GlobalTrajData
+{
+  PolynomialTraj position;
+  double duration{0.0};
+};
+
+struct LocalTrajData
+{
+  UniformBspline position;
+  UniformBspline velocity;
+  UniformBspline acceleration;
+  double duration{0.0};
+  std::uint64_t id{0};
+  std::chrono::steady_clock::time_point start_time;
+};
+
+} // namespace bspline_local_planner

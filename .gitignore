@@ -1,0 +1,12 @@
+/build/
+/install/
+/log/
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+CTestTestfile.cmake
+Testing/
+*.o
+*.a
+*.so
+*.so.*
