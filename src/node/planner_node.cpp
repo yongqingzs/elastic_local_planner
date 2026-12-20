@@ -72,7 +72,6 @@ struct OdometrySample
   std::int64_t stamp;
   Clock::time_point received;
   Eigen::Isometry3d world_from_body;
-  Vec3 body_velocity;
   std::string world_frame;
   std::string child_frame;
 };
@@ -187,7 +186,6 @@ public:
     plan.optimization_iterations = iterations;
     map_ = std::make_shared<LocalGridMap>(grid);
     planner_ = std::make_unique<PlannerManager>(map_, plan);
-    max_velocity_ = plan.max_velocity;
 
     const auto sensor = rclcpp::SensorDataQoS().keep_last(1);
     odom_sub_ = create_subscription<Odom>("/odometry_horizon", sensor,
@@ -515,8 +513,7 @@ private:
     if (!odometry_.empty() && stamp <= odometry_.back().stamp)
       return;
 
-    const auto &velocity = message.twist.twist.linear;
-    odometry_.push_back({stamp, Clock::now(), *transform, {velocity.x, velocity.y, velocity.z},
+    odometry_.push_back({stamp, Clock::now(), *transform,
                          world_frame, message.child_frame_id});
     while (odometry_.size() > 1 &&
            (odometry_.size() > 512 || (stamp - odometry_.front().stamp) * 1e-9 > odom_timeout_))
@@ -618,6 +615,25 @@ private:
   bool eventOwned() const
   {
     return !configured_ || event_path_.ownedBy(config_.task_id, config_.segment_id);
+  }
+
+  std::optional<Vec3> avoidanceTarget(const Vec3 &goal) const
+  {
+    // Search across the route at the original forward lookahead. Moving the
+    // endpoint closer along the route can leave the robot stalled at the obstacle.
+    const Vec3 lateral = Vec3(-goal.y(), goal.x(), 0.0).normalized();
+    const double resolution = map_->getResolution();
+    const double max_offset = std::sqrt(usable_radius_ * usable_radius_ - goal.squaredNorm());
+    for (double offset = resolution; offset < max_offset; offset += resolution)
+    {
+      for (const double side : {-1.0, 1.0})
+      {
+        const Vec3 candidate = goal + side * offset * lateral;
+        if (map_->getInflateOccupancy(candidate) == 0)
+          return candidate;
+      }
+    }
+    return std::nullopt;
   }
 
   void publishReplan(const std::string &reason)
@@ -910,11 +926,6 @@ private:
     // When recovering far from a route, keep the connector inside observed terrain.
     if (distance > horizon_)
       goal *= horizon_ / distance;
-    auto world_header = header;
-    world_header.frame_id = odom.world_frame;
-    goal_pub_->publish(makePoint(world_header, world_from_planning * goal));
-    body_goal_pub_->publish(makePoint(header, goal));
-
     const auto obstacles = cropObstacles(terrain_->points, planning_from_world * terrain_->world_from_cloud,
                                          terrain_filter_);
     publishCrop(obstacles, header, odom.world_from_body.inverse() * world_from_planning);
@@ -924,6 +935,17 @@ private:
       occupied.emplace_back(obstacle.position.x(), obstacle.position.y(), 0.0);
     map_->reset();
     map_->insertPointCloud(occupied);
+
+    const bool avoid = !aligning_yaw && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID;
+    const bool intermediate = !target->final_approach || distance > horizon_;
+    std::optional<Vec3> detour = goal;
+    if (avoid && intermediate && map_->getInflateOccupancy(goal) == 1)
+      detour = avoidanceTarget(goal);
+    auto world_header = header;
+    world_header.frame_id = odom.world_frame;
+    const Vec3 published_goal = detour.value_or(goal);
+    goal_pub_->publish(makePoint(world_header, world_from_planning * published_goal));
+    body_goal_pub_->publish(makePoint(header, published_goal));
 
     if (aligning_yaw)
     {
@@ -939,12 +961,8 @@ private:
     {
       output = followReference(header, reference, planning_from_world);
     }
-    else
+    else if (detour)
     {
-      Vec3 velocity = planning_from_world.linear() * odom.world_from_body.linear() * odom.body_velocity;
-      velocity.z() = 0.0;
-      if (!velocity.allFinite() || velocity.norm() > max_velocity_)
-        velocity.setZero();
       const Vec3 start = Vec3::Zero();
       const auto sample = [&]() {
         auto candidate = sampleBodyPath(planner_->localTrajectory().position,
@@ -960,10 +978,10 @@ private:
         }
         return candidate.poses.size() > 1 ? candidate : output;
       };
-      if (planner_->reboundReplan(start, velocity, Vec3::Zero(), goal, Vec3::Zero()))
-        output = sample();
-      if (output.poses.empty() && planner_->planGlobalTraj(start, goal) &&
-          planner_->reboundReplanFromGlobal())
+      // The follower uses path geometry and manages velocity itself. Pinning
+      // the measured velocity here can keep steering in the previous direction
+      // on each replan even when the next free path turns back toward the route.
+      if (planner_->reboundReplan(start, *detour))
         output = sample();
     }
 
@@ -1016,7 +1034,7 @@ private:
 
   std::string world_frame_, body_frame_;
   double terrain_timeout_, odom_timeout_, lease_timeout_, horizon_, goal_tolerance_, path_spacing_;
-  double usable_radius_, max_velocity_;
+  double usable_radius_;
   TerrainFilter terrain_filter_;
   LocalGridMap::Ptr map_;
   std::unique_ptr<PlannerManager> planner_;

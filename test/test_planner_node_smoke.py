@@ -201,7 +201,15 @@ class TestPlannerNode(unittest.TestCase):
             point = pose.pose.position
             self.assertGreater(math.hypot(point.x - 1.45, point.y), 0.55)
             self.assertEqual(pose.header, detour.header)
-        self.wait_for_path([(3.0, 0.0, 0.0, 0.05)], route, stopped, min_delay=0.25)
+        occupied_lookahead = [(3.0, 0.0, 0.0, 0.05)]
+        offset_path = self.wait_for_path(occupied_lookahead, route, lambda path: moving(path) and
+                                         abs(path.poses[-1].pose.position.y) > 0.55)
+        self.assertAlmostEqual(offset_path.poses[-1].pose.position.x, 3.0, places=4)
+        for pose in offset_path.poses:
+            point = pose.pose.position
+            self.assertGreater(math.hypot(point.x - 3.0, point.y), 0.55)
+        terminal_route = self.make_path([(10.0, 0.0), (10.0, 3.0)])
+        self.wait_for_path(occupied_lookahead, terminal_route, stopped, min_delay=0.25)
         self.wait_for_path([], route, moving)
 
         event_route = self.make_path([(10.0, 0.0), (9.0, 3.0)])
@@ -312,7 +320,7 @@ class TestPlannerNode(unittest.TestCase):
 
         self.node.create_service(SetBool, '/clear_local', clear)
         self.node.create_service(NavigationTask, '/multi_map_nav/abort_navigation', abort)
-        self.wait_for_path([(3.0, 0.0, 0.0, 0.05)], route,
+        self.wait_for_path([(0.35, 0.0, 0.0, 0.05)], route,
                            lambda path: stopped(path) and ('abort', 9) in recovery)
         self.assertEqual(recovery, [('clear', True), ('abort', 9)])
         self.assertEqual(self.states[-1], 2)
