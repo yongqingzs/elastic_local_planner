@@ -131,6 +131,26 @@ std::vector<TerrainPoint> cropObstacles(const std::vector<TerrainPoint> &points,
   return result;
 }
 
+std::vector<TerrainPoint> cropSoftCostPoints(const std::vector<TerrainPoint> &points,
+                                            const Eigen::Isometry3d &planning_from_cloud,
+                                            const TerrainFilter &filter)
+{
+  std::vector<TerrainPoint> result;
+  for (const auto &point : points)
+  {
+    if (!point.position.allFinite() || !std::isfinite(point.intensity) ||
+        !(point.intensity >= filter.obstacle_height_thresh &&
+          point.intensity < filter.cost_traversity_thresh))
+      continue;
+
+    const Vec3 local = planning_from_cloud * point.position;
+    if (local.z() > filter.min_height && local.z() < filter.max_height &&
+        local.head<2>().stableNorm() < filter.radius)
+      result.push_back({local, point.intensity});
+  }
+  return result;
+}
+
 bool ReferencePath::update(const nav_msgs::msg::Path &path, const std::string &world_frame)
 {
   std::vector<Vec3> points;

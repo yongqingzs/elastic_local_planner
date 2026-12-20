@@ -71,6 +71,29 @@ TEST(PathAdapter, CropsByHeightRadiusAndLowTraversability)
   EXPECT_DOUBLE_EQ(obstacles.front().intensity, 0.1);
 }
 
+TEST(PathAdapter, CropsSoftCostsByTraversabilityHeightAndRadius)
+{
+  TerrainFilter filter;
+  filter.cost_traversity_thresh = 0.8;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<TerrainPoint> points{
+    {{1.0, 0, 0.0}, 0.19}, {{1.0, 0, 0.0}, 0.2}, {{2.0, 0, 0.5}, 0.79},
+    {{1.0, 0, 0.0}, 0.8}, {{1.0, 0, 0.0}, 1.0},
+    {{1.0, 0, 0.75}, 0.5}, {{1.0, 0, -1.25}, 0.5}, {{0.5, 5.0, 0.0}, 0.5},
+    {{nan, 0, 0.0}, 0.5}, {{1.0, 0, 0.0}, nan}};
+  Eigen::Isometry3d local = Eigen::Isometry3d::Identity();
+  local.translation() = Vec3(-0.5, 0.0, 0.25);
+
+  const auto costs = cropSoftCostPoints(points, local, filter);
+  ASSERT_EQ(costs.size(), 2u);
+  EXPECT_TRUE(costs[0].position.isApprox(Vec3(0.5, 0, 0.25)));
+  EXPECT_DOUBLE_EQ(costs[0].intensity, 0.2);
+  EXPECT_TRUE(costs[1].position.isApprox(Vec3(1.5, 0, 0.75)));
+  EXPECT_DOUBLE_EQ(costs[1].intensity, 0.79);
+  filter.cost_traversity_thresh = filter.obstacle_height_thresh;
+  EXPECT_TRUE(cropSoftCostPoints(points, local, filter).empty());
+}
+
 TEST(PathAdapter, ProjectsOnSegmentsAndKeepsForwardProgress)
 {
   ReferencePath reference;

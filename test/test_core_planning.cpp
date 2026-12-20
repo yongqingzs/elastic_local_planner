@@ -103,6 +103,45 @@ TEST_F(CorePlanning, SingleObstacleInflatesAndBothPlannersDetour)
   EXPECT_GT(map->getSignedDistance(goal), 0);
 }
 
+TEST_F(CorePlanning, TraversabilityCostBendsFreePathAwayFromTerrain)
+{
+  const Vec3 offset(0.0, 0.05, 0.0);
+  const Vec3 from = start + offset;
+  const Vec3 to = goal + offset;
+  for (int x = -8; x <= 8; ++x)
+    map->setSoftCost({(x + 0.5) * map->getResolution(), 0.15, 0.0}, 1.0);
+
+  PlannerManager baseline(map);
+  ASSERT_TRUE(baseline.reboundReplan(from, to));
+  const auto straight = baseline.sampleLocalPath(0.02);
+  ASSERT_GT(straight.size(), 2u);
+  for (const auto &point : straight)
+    EXPECT_NEAR(point.y(), from.y(), 1e-9);
+
+  PlanParameters parameters;
+  parameters.traversability_cost_weight = 0.5;
+  PlannerManager planner(map, parameters);
+  ASSERT_TRUE(planner.reboundReplan(from, to));
+  const auto path = planner.sampleLocalPath(0.02);
+  ASSERT_GT(path.size(), 2u);
+  EXPECT_TRUE(path.front().isApprox(from, 1e-9));
+  EXPECT_TRUE(path.back().isApprox(to, 1e-9));
+  EXPECT_TRUE(BsplineOptimizer::isCollisionFree(
+      planner.localTrajectory().position.getControlPoint(), *map));
+  EXPECT_TRUE(std::any_of(path.begin(), path.end(), [&](const Vec3 &point) {
+    return std::abs(point.x()) < 0.5 && point.y() < from.y() - 0.03;
+  }));
+
+  const auto &trajectory = planner.localTrajectory();
+  for (double t = 0; t <= trajectory.duration; t += 0.02)
+  {
+    const Vec3 point = trajectory.position.evaluateDeBoorT(t);
+    const Vec3 velocity = trajectory.velocity.evaluateDeBoorT(t);
+    EXPECT_TRUE(map->isFootprintFree(point.head<2>(), std::atan2(velocity.y(), velocity.x()),
+                                     1.0, 0.47));
+  }
+}
+
 TEST_F(CorePlanning, FreshGlobalSeedProducesAFreeLocalPath)
 {
   PlannerManager planner(map);
@@ -137,6 +176,67 @@ TEST_F(CorePlanning, NonFinitePointsAreIgnored)
   map->insertPointCloud({Vec3(nan, 0, 0), obstacle});
   EXPECT_EQ(map->getOccupancy(obstacle), 1);
   EXPECT_EQ(map->getOccupancy(Vec3(nan, 0, 0)), -1);
+}
+
+TEST_F(CorePlanning, SoftCostClampsMaxMergesAndResets)
+{
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const Vec3 ground(0.05, 0.05, 0.0);
+  const Vec3 outside(4.0, 0.05, 0.0);
+  EXPECT_DOUBLE_EQ(map->getSoftCost(ground), 0.0);
+  map->setSoftCost(ground, -0.5);
+  EXPECT_DOUBLE_EQ(map->getSoftCost(ground), 0.0);
+  map->setSoftCost(ground, 0.6);
+  map->setSoftCost(ground + Vec3(0.01, 0.01, 0.0), 0.4);
+  map->setSoftCost(ground, nan);
+  map->setSoftCost(ground, inf);
+  map->setSoftCost(outside, 1.0);
+  map->setSoftCost({nan, 0.05, 0.0}, 1.0);
+  EXPECT_DOUBLE_EQ(map->getSoftCost(ground), 0.6);
+  EXPECT_DOUBLE_EQ(map->getSoftCost(outside), 0.0);
+  EXPECT_DOUBLE_EQ(map->getSoftCost({3.95, 0.05, 0.0}), 0.0);
+  EXPECT_DOUBLE_EQ(map->getSoftCost({nan, 0.05, 0.0}), 0.0);
+  map->setSoftCost(ground, 1.5);
+  EXPECT_DOUBLE_EQ(map->getSoftCost(ground), 1.0);
+  EXPECT_EQ(map->getOccupancy(ground), 0);
+  EXPECT_EQ(map->getInflateOccupancy(ground), 0);
+  map->reset();
+  EXPECT_DOUBLE_EQ(map->getSoftCost(ground), 0.0);
+}
+
+TEST(LocalGridMapSoftCost, InterpolatesGroundLayerAndReturnsAnalyticGradient)
+{
+  GridMapParameters parameters;
+  parameters.min_bound = {0.0, 0.0, -1.0};
+  parameters.max_bound = {2.5, 2.0, 1.0};
+  parameters.resolution = 1.0;
+  LocalGridMap map(parameters);
+  map.setSoftCost({1.5, 0.5, 0.0}, 0.1);
+  map.setSoftCost({2.25, 0.5, 0.0}, 0.7);
+  map.setSoftCost({1.5, 1.5, 0.0}, 0.3);
+  map.setSoftCost({2.25, 1.5, 0.0}, 0.5);
+  map.setSoftCost({2.25, 1.5, -0.5}, 1.0);
+
+  double cost;
+  Eigen::Vector2d gradient;
+  ASSERT_TRUE(map.sampleSoftCostBilinear({1.6875, 1.25}, cost, gradient));
+  EXPECT_NEAR(cost, 0.325, 1e-12);
+  EXPECT_NEAR(gradient.x(), 0.4, 1e-12);
+  EXPECT_NEAR(gradient.y(), 0.1, 1e-12);
+  ASSERT_TRUE(map.sampleSoftCostBilinear({2.25, 1.5}, cost, gradient));
+  EXPECT_DOUBLE_EQ(cost, 0.5);
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (const auto &xy : {Eigen::Vector2d(0.49, 1.25), Eigen::Vector2d(2.26, 1.25),
+                         Eigen::Vector2d(1.5, 1.51), Eigen::Vector2d(1.5, nan)})
+  {
+    cost = 1.0;
+    gradient.setOnes();
+    EXPECT_FALSE(map.sampleSoftCostBilinear(xy, cost, gradient));
+    EXPECT_DOUBLE_EQ(cost, 0.0);
+    EXPECT_TRUE(gradient.isZero());
+  }
 }
 
 TEST(LocalGridMapFootprint, FitsNarrowCorridorOnlyWhenAligned)

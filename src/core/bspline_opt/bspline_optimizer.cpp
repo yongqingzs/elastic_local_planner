@@ -73,10 +73,13 @@ namespace bspline_local_planner
   BsplineOptimizer::BsplineOptimizer(LocalGridMap::Ptr map, const Parameters &p, bool search_3d)
   : grid_map_(std::move(map)), a_star_(grid_map_, search_3d),
     lambda1_(p.smoothness_weight), lambda2_(p.collision_weight),
-    lambda3_(p.feasibility_weight), lambda4_(p.fitness_weight), dist0_(p.clearance),
+    lambda3_(p.feasibility_weight), lambda4_(p.fitness_weight),
+    lambda_cost_(p.traversability_cost_weight), dist0_(p.clearance),
     max_vel_(p.max_velocity), max_acc_(p.max_acceleration), search_3d_(search_3d),
     max_iterations_(p.max_iterations)
   {
+    if (!std::isfinite(lambda_cost_) || lambda_cost_ < 0.0)
+      throw std::invalid_argument("Traversability cost weight must be finite and non-negative");
     if (max_iterations_ <= 0)
       throw std::invalid_argument("Optimizer iteration limit must be positive");
     for (const double value : {lambda1_, lambda2_, lambda3_, lambda4_, dist0_, max_vel_, max_acc_})
@@ -237,6 +240,22 @@ namespace bspline_local_planner
           cost += a * dist_err * dist_err + b * dist_err + c;
           gradient.col(i) += -(2.0 * a * dist_err + b) * dist_grad;
         }
+      }
+    }
+  }
+
+  void BsplineOptimizer::calcTraversabilityCost(const Eigen::MatrixXd &q, double &cost,
+                                               Eigen::MatrixXd &gradient)
+  {
+    cost = 0.0;
+    for (int i = order_; i < cps_.size - order_; ++i)
+    {
+      double c;
+      Eigen::Vector2d g;
+      if (grid_map_->sampleSoftCostBilinear(q.col(i).head<2>(), c, g) && c > 0.0)
+      {
+        cost += c * c;
+        gradient.col(i).head<2>() += 2.0 * c * g;
       }
     }
   }
@@ -649,6 +668,14 @@ namespace bspline_local_planner
 
     Eigen::MatrixXd grad_3D = lambda1_ * g_smoothness + new_lambda2_ * g_distance +
                               lambda3_ * g_feasibility;
+    if (lambda_cost_ > 0.0)
+    {
+      double f_cost;
+      Eigen::MatrixXd g_cost = Eigen::MatrixXd::Zero(3, cps_.size);
+      calcTraversabilityCost(cps_.points, f_cost, g_cost);
+      f_combine += lambda_cost_ * f_cost;
+      grad_3D += lambda_cost_ * g_cost;
+    }
     if (!search_3d_)
       grad_3D.row(2).setZero();
     memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));

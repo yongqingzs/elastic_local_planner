@@ -18,6 +18,7 @@ struct PlanParameters
   double control_point_spacing{0.2};
   bool search_3d{false};
   int optimization_iterations{200};
+  double traversability_cost_weight{0.0};
 };
 
 struct GlobalTrajData

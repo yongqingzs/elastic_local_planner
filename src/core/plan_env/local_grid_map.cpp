@@ -37,6 +37,7 @@ LocalGridMap::LocalGridMap(const GridMapParameters &parameters)
     total *= dimensions_[axis];
   }
   inflation_counts_.resize(total, 0);
+  soft_costs_.resize(total, 0.0);
 
   const double radius_cells = p.robot_radius / p.resolution;
   const double horizontal_extent = p.robot_radius > 0 ? std::ceil(radius_cells) + 1.0 : 0.0;
@@ -101,6 +102,71 @@ int LocalGridMap::getOccupancy(const Eigen::Vector3d &position) const
 int LocalGridMap::getInflateOccupancy(const Eigen::Vector3d &position) const
 {
   return isInMap(position) ? inflation_counts_[address(positionToIndex(position))] != 0 : -1;
+}
+
+void LocalGridMap::setSoftCost(const Eigen::Vector3d &position, double cost)
+{
+  if (!isInMap(position) || !std::isfinite(cost))
+    return;
+
+  auto &stored = soft_costs_[address(positionToIndex(position))];
+  stored = std::max(stored, std::clamp(cost, 0.0, 1.0));
+}
+
+double LocalGridMap::getSoftCost(const Eigen::Vector3d &position) const
+{
+  return isInMap(position) ? soft_costs_[address(positionToIndex(position))] : 0.0;
+}
+
+bool LocalGridMap::sampleSoftCostBilinear(const Eigen::Vector2d &xy, double &cost,
+                                        Eigen::Vector2d &grad) const
+{
+  cost = 0.0;
+  grad.setZero();
+  const Eigen::Vector3d ground(xy.x(), xy.y(), 0.0);
+  if (!isInMap(ground))
+    return false;
+
+  const Eigen::Vector2d first_center = indexToPosition(Eigen::Vector3i::Zero()).head<2>();
+  const Eigen::Vector2d last_center = indexToPosition(dimensions_ - Eigen::Vector3i::Ones()).head<2>();
+  if ((xy.array() < first_center.array()).any() || (xy.array() > last_center.array()).any())
+    return false;
+
+  const Eigen::Vector3i cell = positionToIndex(ground);
+  const Eigen::Vector3d center = indexToPosition(cell);
+  Eigen::Vector3i lower = cell;
+  Eigen::Vector3i upper = cell;
+  Eigen::Vector2d fraction = Eigen::Vector2d::Zero();
+  Eigen::Vector2d spacing = Eigen::Vector2d::Ones();
+  for (int axis = 0; axis < 2; ++axis)
+  {
+    if (dimensions_[axis] == 1)
+      continue;
+
+    lower[axis] = std::clamp(cell[axis] - (xy[axis] < center[axis]), 0, dimensions_[axis] - 2);
+    upper[axis] = lower[axis] + 1;
+  }
+  const Eigen::Vector3d lower_center = indexToPosition(lower);
+  const Eigen::Vector3d upper_center = indexToPosition(upper);
+  for (int axis = 0; axis < 2; ++axis)
+  {
+    if (upper_center[axis] > lower_center[axis])
+    {
+      spacing[axis] = upper_center[axis] - lower_center[axis];
+      fraction[axis] = (xy[axis] - lower_center[axis]) / spacing[axis];
+    }
+  }
+
+  const double c00 = soft_costs_[address(lower)];
+  const double c10 = soft_costs_[address({upper.x(), lower.y(), cell.z()})];
+  const double c01 = soft_costs_[address({lower.x(), upper.y(), cell.z()})];
+  const double c11 = soft_costs_[address(upper)];
+  const double bottom = c00 + fraction.x() * (c10 - c00);
+  const double top = c01 + fraction.x() * (c11 - c01);
+  cost = bottom + fraction.y() * (top - bottom);
+  grad.x() = ((1.0 - fraction.y()) * (c10 - c00) + fraction.y() * (c11 - c01)) / spacing.x();
+  grad.y() = (top - bottom) / spacing.y();
+  return true;
 }
 
 void LocalGridMap::setOccupied(const Eigen::Vector3i &index, bool occupied)
@@ -168,6 +234,7 @@ void LocalGridMap::reset()
 {
   occupied_.clear();
   std::fill(inflation_counts_.begin(), inflation_counts_.end(), 0);
+  std::fill(soft_costs_.begin(), soft_costs_.end(), 0.0);
 }
 
 double LocalGridMap::getSignedDistance(const Eigen::Vector3d &position) const

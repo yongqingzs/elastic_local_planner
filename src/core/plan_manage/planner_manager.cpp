@@ -88,7 +88,8 @@ std::vector<Vec3> resamplePolyline(const std::vector<Vec3> &path, std::size_t se
 PlannerManager::PlannerManager(LocalGridMap::Ptr map, const PlanParameters &parameters)
 : map_(std::move(map)), parameters_(parameters),
   optimizer_(map_, {1.0, 1.0, 0.1, 1.0, 0.2, parameters.max_velocity,
-                    parameters.max_acceleration, parameters.optimization_iterations},
+                    parameters.max_acceleration, parameters.optimization_iterations,
+                    parameters.traversability_cost_weight},
              parameters.search_3d),
   search_(map_, parameters.search_3d)
 {

@@ -22,6 +22,9 @@ bspline_local_planner_node:
     # /terrain_map intensity is traversability [0, 1]. Lower values are obstacles.
     # Keep terrain points strictly between the two height limits (meters).
     obstacle_height_thresh: 0.2
+    # Apply a soft penalty for obstacle_height_thresh <= intensity < cost_traversity_thresh.
+    cost_traversity_thresh: 1.0
+    traversability_cost_weight: 0.5  # Set to zero to disable the penalty.
     terrain_min_height: -1.0
     terrain_max_height: 1.0
     publish_cloud_crop: false

@@ -58,6 +58,10 @@ public:
   int getOccupancy(const Eigen::Vector3d &position) const;
   int getInflateOccupancy(const Eigen::Vector3d &position) const;
 
+  void setSoftCost(const Eigen::Vector3d &position, double cost);
+  double getSoftCost(const Eigen::Vector3d &position) const;
+  bool sampleSoftCostBilinear(const Eigen::Vector2d &xy, double &cost, Eigen::Vector2d &grad) const;
+
   // Signed Euclidean distance to raw occupancy, represented by voxel boxes.
   // Positive in free space, negative inside occupied space, NaN outside the map.
   double getSignedDistance(const Eigen::Vector3d &position) const;
@@ -89,6 +93,7 @@ private:
   Eigen::Vector3i dimensions_;
   std::vector<Eigen::Vector3i> inflation_offsets_;
   std::vector<std::size_t> inflation_counts_;
+  std::vector<double> soft_costs_;
   std::unordered_set<std::size_t> occupied_;
 };
 

@@ -49,6 +49,7 @@ namespace bspline_local_planner
       double max_velocity{1.0};
       double max_acceleration{2.0};
       int max_iterations{200};
+      double traversability_cost_weight{0.0};
     };
 
     BsplineOptimizer(LocalGridMap::Ptr map, const Parameters &parameters, bool search_3d = false);
@@ -78,6 +79,7 @@ namespace bspline_local_planner
     double lambda2_, new_lambda2_; // distance weight
     double lambda3_;               // feasibility weight
     double lambda4_;               // curve fitting
+    double lambda_cost_{0.0};
     //
     double dist0_;             // safe distance
     double max_vel_, max_acc_; // dynamic limits
@@ -98,6 +100,7 @@ namespace bspline_local_planner
     void calcFeasibilityCost(const Eigen::MatrixXd &q, double &cost,
                              Eigen::MatrixXd &gradient);
     void calcDistanceCostRebound(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient, int iter_num, double smoothness_cost);
+    void calcTraversabilityCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void calcFitnessCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void check_collision_and_rebound();
     std::vector<std::vector<Eigen::Vector3d>> updateCollisionDirections();

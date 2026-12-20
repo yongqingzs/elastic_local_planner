@@ -34,12 +34,17 @@ struct TerrainFilter
   double max_height{1.0};
   // Traversability threshold. Height is represented by position.z().
   double obstacle_height_thresh{0.2};
+  double cost_traversity_thresh{1.0};
 };
 
 std::optional<std::vector<TerrainPoint>> readTerrain(const sensor_msgs::msg::PointCloud2 &cloud);
 std::vector<TerrainPoint> cropObstacles(const std::vector<TerrainPoint> &points,
                                        const Eigen::Isometry3d &planning_from_cloud,
                                        const TerrainFilter &filter);
+
+std::vector<TerrainPoint> cropSoftCostPoints(const std::vector<TerrainPoint> &points,
+                                            const Eigen::Isometry3d &planning_from_cloud,
+                                            const TerrainFilter &filter);
 
 struct LocalTarget
 {

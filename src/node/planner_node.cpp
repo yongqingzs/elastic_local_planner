@@ -141,6 +141,7 @@ public:
     terrain_filter_.min_height = declare_parameter<double>("terrain_min_height", -1.0);
     terrain_filter_.max_height = declare_parameter<double>("terrain_max_height", 1.0);
     terrain_filter_.obstacle_height_thresh = declare_parameter<double>("obstacle_height_thresh", 0.2);
+    terrain_filter_.cost_traversity_thresh = declare_parameter<double>("cost_traversity_thresh", 1.0);
     require_health_ = declare_parameter<bool>("localization_health_enabled", true);
     health_timeout_ = positiveParameter("localization_health_timeout", 0.2);
     guard_.enabled = declare_parameter<bool>("dynamic_safety_guard_enabled", false);
@@ -184,7 +185,16 @@ public:
         horizon_ >= usable_radius_)
       throw std::invalid_argument("Invalid planning frames, terrain crop or planning window");
 
+    if (!std::isfinite(terrain_filter_.cost_traversity_thresh) ||
+        terrain_filter_.cost_traversity_thresh < terrain_filter_.obstacle_height_thresh ||
+        terrain_filter_.cost_traversity_thresh > 1.0)
+      throw std::invalid_argument("cost_traversity_thresh must be between obstacle_height_thresh and 1.0");
+    traversability_cost_weight_ = declare_parameter<double>("traversability_cost_weight", 0.5);
+    if (!std::isfinite(traversability_cost_weight_) || traversability_cost_weight_ < 0.0)
+      throw std::invalid_argument("traversability_cost_weight must be finite and non-negative");
+
     PlanParameters plan;
+    plan.traversability_cost_weight = traversability_cost_weight_;
     plan.max_velocity = positiveParameter("max_velocity", 1.0);
     plan.max_acceleration = positiveParameter("max_acceleration", 2.0);
     plan.control_point_spacing = positiveParameter("control_point_spacing", 0.25);
@@ -953,8 +963,8 @@ private:
     // When recovering far from a route, keep the connector inside observed terrain.
     if (distance > horizon_)
       goal *= horizon_ / distance;
-    const auto obstacles = cropObstacles(terrain_->points, planning_from_world * terrain_->world_from_cloud,
-                                         terrain_filter_);
+    const Eigen::Isometry3d planning_from_cloud = planning_from_world * terrain_->world_from_cloud;
+    const auto obstacles = cropObstacles(terrain_->points, planning_from_cloud, terrain_filter_);
     publishCrop(obstacles, header, odom.world_from_body.inverse() * world_from_planning);
     std::vector<Vec3> occupied;
     occupied.reserve(obstacles.size());
@@ -962,6 +972,17 @@ private:
       occupied.emplace_back(obstacle.position.x(), obstacle.position.y(), 0.0);
     map_->reset();
     map_->insertPointCloud(occupied);
+    const double cost_threshold = terrain_filter_.cost_traversity_thresh;
+    const double cost_range = cost_threshold - terrain_filter_.obstacle_height_thresh;
+    if (traversability_cost_weight_ > 0.0 && cost_range > 0.0)
+    {
+      const auto soft_points = cropSoftCostPoints(terrain_->points, planning_from_cloud, terrain_filter_);
+      for (const auto &point : soft_points)
+      {
+        const double cost = (cost_threshold - point.intensity) / cost_range;
+        map_->setSoftCost({point.position.x(), point.position.y(), 0.0}, cost);
+      }
+    }
 
     const bool avoid = !aligning_yaw && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID;
     const bool intermediate = !target->final_approach || distance > horizon_;
@@ -1071,6 +1092,7 @@ private:
   double terrain_timeout_, odom_timeout_, lease_timeout_, horizon_, goal_tolerance_, path_spacing_;
   double usable_radius_, footprint_length_, footprint_width_;
   TerrainFilter terrain_filter_;
+  double traversability_cost_weight_;
   LocalGridMap::Ptr map_;
   std::unique_ptr<PlannerManager> planner_;
   std::deque<OdometrySample> odometry_;
