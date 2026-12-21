@@ -35,6 +35,8 @@ struct TerrainFilter
   // Traversability threshold. Height is represented by position.z().
   double obstacle_height_thresh{0.2};
   double cost_traversity_thresh{1.0};
+  int min_obstacle_neighbors{1};
+  double neighbor_radius{0.18};
 };
 
 std::optional<std::vector<TerrainPoint>> readTerrain(const sensor_msgs::msg::PointCloud2 &cloud);
@@ -60,7 +62,7 @@ public:
   // Empty or invalid paths clear the reference. Repeated geometry preserves progress.
   bool update(const nav_msgs::msg::Path &path, const std::string &world_frame);
   std::optional<LocalTarget> select(const Eigen::Vector3d &position, double horizon,
-                                    double goal_tolerance);
+                                    double goal_tolerance, double max_vertical_distance = 1.2);
   double distanceTo(const Eigen::Vector3d &position) const;
   std::vector<Eigen::Vector3d> corridor(double horizon) const;
 

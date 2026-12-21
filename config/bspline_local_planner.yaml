@@ -13,15 +13,19 @@ bspline_local_planner_node:
 
     # Crop radius and voxel size in meters. The grid has one ground layer.
     local_map_radius: 5.0
-    map_resolution: 0.12
+    map_resolution: 0.08
     vehicle_length: 1.0
     vehicle_width: 0.47
     footprint_padding: 0.0
     # Search and optimization use inflation slightly above the vehicle's half-width.
-    inflation_radius: 0.28
+    inflation_radius: 0.22
     # /terrain_map intensity is traversability [0, 1]. Lower values are obstacles.
     # Keep terrain points strictly between the two height limits (meters).
     obstacle_height_thresh: 0.2
+    obstacle_min_neighbors: 1
+    obstacle_neighbor_radius: 0.18
+    dynamic_obstacle_margin: 0.35
+    dynamic_obstacle_max_age: 0.35
     # Apply a soft penalty for obstacle_height_thresh <= intensity < cost_traversity_thresh.
     cost_traversity_thresh: 1.0
     traversability_cost_weight: 0.5  # Set to zero to disable the penalty.
@@ -32,6 +36,7 @@ bspline_local_planner_node:
     # Distances are in meters. Keep the footprint inside the terrain crop.
     planning_horizon: 3.0
     goal_tolerance: 0.2
+    max_vertical_distance: 1.2
     path_sample_spacing: 0.08
     control_point_spacing: 0.25
     max_velocity: 1.0       # m/s

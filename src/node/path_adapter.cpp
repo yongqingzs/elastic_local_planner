@@ -7,6 +7,9 @@
 #include <cstring>
 #include <limits>
 #include <string_view>
+#include <unordered_map>
+
+#include "bspline_local_planner/node/xy_cell.hpp"
 
 namespace bspline_local_planner
 {
@@ -128,7 +131,61 @@ std::vector<TerrainPoint> cropObstacles(const std::vector<TerrainPoint> &points,
         local.head<2>().squaredNorm() < radius_squared)
       result.push_back({local, point.intensity});
   }
-  return result;
+  if (filter.min_obstacle_neighbors <= 0 || !(filter.neighbor_radius > 0.0) ||
+      !std::isfinite(filter.neighbor_radius))
+    return result;
+
+  using Quadrants = std::array<std::vector<std::size_t>, 4>;
+  std::unordered_map<XYCell, Quadrants, XYCellHash> cells;
+  cells.reserve(result.size());
+  const double radius = filter.neighbor_radius;
+  const auto minimum = static_cast<std::size_t>(filter.min_obstacle_neighbors);
+  const auto cellOf = [&](const TerrainPoint &point) {
+    return xyCell(point.position.x(), point.position.y(), radius);
+  };
+  const auto quadrantOf = [&](const TerrainPoint &point, const XYCell &cell) {
+    const bool right = point.position.x() / radius - cell.first >= 0.5;
+    const bool top = point.position.y() / radius - cell.second >= 0.5;
+    return 2 * right + top;
+  };
+  for (std::size_t i = 0; i < result.size(); ++i)
+  {
+    const auto cell = cellOf(result[i]);
+    cells[cell][quadrantOf(result[i], cell)].push_back(i);
+  }
+
+  std::vector<TerrainPoint> clustered;
+  clustered.reserve(result.size());
+  for (std::size_t i = 0; i < result.size(); ++i)
+  {
+    const auto key = cellOf(result[i]);
+    const auto [x, y] = key;
+    const auto &own_quadrant = cells.at(key)[quadrantOf(result[i], key)];
+    // A quadrant's diagonal is shorter than the radius. Only quadrants with at
+    // most the requested neighbor count need pairwise distance checks.
+    std::size_t neighbors = own_quadrant.size() - 1;
+    for (int dx = -1; dx <= 1 && neighbors < minimum; ++dx)
+      for (int dy = -1; dy <= 1 && neighbors < minimum; ++dy)
+      {
+        const auto cell = cells.find({x + dx, y + dy});
+        if (cell == cells.end())
+          continue;
+        for (const auto &quadrant : cell->second)
+        {
+          if (&quadrant == &own_quadrant)
+            continue;
+          for (const auto other : quadrant)
+            if ((result[other].position - result[i].position).head<2>().squaredNorm() <=
+                radius * radius && ++neighbors == minimum)
+              break;
+          if (neighbors >= minimum)
+            break;
+        }
+      }
+    if (neighbors >= minimum)
+      clustered.push_back(result[i]);
+  }
+  return clustered;
 }
 
 std::vector<TerrainPoint> cropSoftCostPoints(const std::vector<TerrainPoint> &points,
@@ -200,37 +257,49 @@ bool ReferencePath::update(const nav_msgs::msg::Path &path, const std::string &w
 }
 
 std::optional<LocalTarget> ReferencePath::select(const Vec3 &position, double horizon,
-                                                double goal_tolerance)
+                                                double goal_tolerance, double max_vertical_distance)
 {
   if (points_.empty() || !position.allFinite() || !std::isfinite(horizon) || horizon <= 0 ||
-      !std::isfinite(goal_tolerance) || goal_tolerance < 0)
+      !std::isfinite(goal_tolerance) || goal_tolerance < 0 ||
+      !std::isfinite(max_vertical_distance) || max_vertical_distance < 0)
     return std::nullopt;
   double closest_arc = progress_;
   double best_distance = std::numeric_limits<double>::infinity();
   const auto first = std::upper_bound(arcs_.begin(), arcs_.end(), progress_);
-  for (std::size_t i = first - arcs_.begin(); i < points_.size(); ++i)
-  {
-    const Vec3 delta = points_[i] - points_[i - 1];
-    const double length = arcs_[i] - arcs_[i - 1];
-    const double offset = std::clamp((position - points_[i - 1]).head<2>().dot(
-        delta.head<2>() / length), std::max(0.0, progress_ - arcs_[i - 1]), length);
-    const Vec3 projected = points_[i - 1] + (offset / length) * delta;
-    const double distance = (position - projected).head<2>().squaredNorm();
-    if (distance < best_distance)
+  const auto projectUntil = [&](double end_arc) {
+    for (std::size_t i = first - arcs_.begin(); i < points_.size() && arcs_[i - 1] <= end_arc; ++i)
     {
-      best_distance = distance;
-      closest_arc = arcs_[i - 1] + offset;
+      const Vec3 delta = points_[i] - points_[i - 1];
+      const double length = arcs_[i] - arcs_[i - 1];
+      const double offset = std::clamp((position - points_[i - 1]).head<2>().dot(
+          delta.head<2>() / length), std::max(0.0, progress_ - arcs_[i - 1]),
+          std::min(length, end_arc - arcs_[i - 1]));
+      const Vec3 projected = points_[i - 1] + (offset / length) * delta;
+      if (std::abs(projected.z() - position.z()) > max_vertical_distance)
+        continue;
+      const double distance = (position - projected).head<2>().squaredNorm();
+      if (distance < best_distance)
+      {
+        best_distance = distance;
+        closest_arc = arcs_[i - 1] + offset;
+      }
     }
-  }
+  };
+  const double window_end = progress_ + std::max(horizon, 4.0);
+  projectUntil(std::min(window_end, arcs_.back()));
+  if (!std::isfinite(best_distance) && window_end < arcs_.back())
+    projectUntil(arcs_.back());
+
   progress_ = closest_arc;
-  if (arcs_.back() - progress_ <= goal_tolerance &&
+  const bool terminal_height_matches = std::abs(points_.back().z() - position.z()) <= max_vertical_distance;
+  if (terminal_height_matches && arcs_.back() - progress_ <= goal_tolerance &&
       (points_.back() - position).head<2>().norm() <= goal_tolerance)
     return LocalTarget{points_.back(), progress_, true, true};
 
   const double target_arc = progress_ + horizon;
   const auto end = std::upper_bound(arcs_.begin(), arcs_.end(), target_arc);
   if (end == arcs_.end())
-    return LocalTarget{points_.back(), progress_, false, true};
+    return LocalTarget{points_.back(), progress_, false, terminal_height_matches};
   const std::size_t i = end - arcs_.begin();
   const double fraction = (target_arc - arcs_[i - 1]) / (arcs_[i] - arcs_[i - 1]);
   return LocalTarget{points_[i - 1] + fraction * (points_[i] - points_[i - 1]), progress_, false, false};

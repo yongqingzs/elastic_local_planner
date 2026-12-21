@@ -27,6 +27,10 @@ from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Bool, Header, String, UInt8
 
 
+def obstacle_cluster(x, y):
+    return [(x, y, 0.0, 0.05), (x, y + 0.01, 0.0, 0.05)]
+
+
 def generate_test_description():
     params = FilePath(get_package_share_directory('bspline_local_planner'))
     planner = Node(
@@ -214,17 +218,18 @@ class TestPlannerNode(unittest.TestCase):
 
         subscriptions = dict(self.node.get_subscriber_names_and_types_by_node(
             'bspline_local_planner_node', '/'))
-        self.assertFalse({'/tf', '/tf_static'} & subscriptions.keys())
-        self.assertTrue({
+        self.assertEqual(set(subscriptions) - {'/parameter_events'}, {
             '/odometry_horizon', '/terrain_map', '/plan',
             '/multi_map_nav/event_plan', '/multi_map_nav/event_path_lease',
-        } <= subscriptions.keys())
+            '/localization_health', '/localization_reset', '/robot_gait_state',
+            '/intent_safety_guard/allow_motion',
+        })
 
-        obstacle = [(1.45, 0.0, 0.0, 0.05)]
+        obstacle = obstacle_cluster(1.45, 0.0)
         detour = self.wait_for_path(obstacle, route, lambda path: moving(path) and
                                     max(abs(p.pose.position.y) for p in path.poses) > 0.235)
         self.assert_footprint_clear(detour, 1.45)
-        occupied_lookahead = [(3.0, 0.0, 0.0, 0.05)]
+        occupied_lookahead = obstacle_cluster(3.0, 0.0)
         offset_path = self.wait_for_path(occupied_lookahead, route, lambda path: moving(path) and
                                          abs(path.poses[-1].pose.position.y) > 0.235)
         self.assertAlmostEqual(offset_path.poses[-1].pose.position.x, 3.0, places=4)
@@ -241,11 +246,11 @@ class TestPlannerNode(unittest.TestCase):
         # A nearly lateral path can clear the voxel at its tangent while the
         # robot's current rear corner overlaps it.
         side_route = self.make_path([(10.0, 0.0), (14.5, -4.0)])
-        rear_corner = [(-0.53, -0.20, 0.0, 0.05)]
+        rear_corner = obstacle_cluster(-0.49, -0.20)
         self.wait_for_path(rear_corner, side_route, stopped, min_delay=0.25)
 
         # A clear forward path cannot immediately undo motion toward a rear obstacle.
-        rear_obstacle = [(-0.7, 0.0, 0.0, 0.05)]
+        rear_obstacle = obstacle_cluster(-0.7, 0.0)
         self.wait_for_path(rear_obstacle, route, moving)
         self.forward_velocity = -1.2
         self.wait_for_path(rear_obstacle, route, stopped, min_delay=0.25)
@@ -254,7 +259,7 @@ class TestPlannerNode(unittest.TestCase):
 
         terminal_route = self.make_path([(10.0, 0.0), (10.0, 3.0)])
         # The obstacle clears inflation at the goal but intersects the front of the vehicle.
-        self.wait_for_path([(3.48, 0.0, 0.0, 0.05)], terminal_route, stopped, min_delay=0.25)
+        self.wait_for_path(obstacle_cluster(3.48, 0.0), terminal_route, stopped, min_delay=0.25)
         self.wait_for_path([], route, moving)
 
         event_route = self.make_path([(10.0, 0.0), (9.0, 3.0)])
@@ -319,7 +324,7 @@ class TestPlannerNode(unittest.TestCase):
         self.assertEqual(goal['schema_version'], 1)
         self.assertEqual(goal['segment_id'], 1)
         self.assertEqual(goal['terminal_pose']['frame_id'], 'odom')
-        self.assertEqual(goal['terminal_pose']['position'], [10.0, 4.0, 0.0])
+        self.assertEqual(goal['terminal_pose']['position'], [10.0, 3.0, 0.0])
         self.assertFalse(goal['final_approach'])
 
         for mode in (3, 9, None):
@@ -340,15 +345,16 @@ class TestPlannerNode(unittest.TestCase):
         self.wait_for_path([], route, stopped, at_goal=True, min_delay=0.2)
         self.assertEqual(self.states[-1], 2)
         self.assertTrue(self.goal_states[-1]['final_approach'])
+        self.assertEqual(self.goal_states[-1]['terminal_pose']['position'], [10.0, 4.0, 0.0])
         self.assertFalse(self.blocks)
 
         self.configure_segment(2, route)
         self.set_policy('stop')
-        obstacle = [(1.45, 0.0, 0.0, 0.05)]
+        obstacle = obstacle_cluster(1.45, 0.0)
         self.wait_for_path([], route, moving)
         self.wait_for_path(obstacle, route, stopped, min_delay=0.2)
         self.wait_for_path([], route, moving)
-        self.wait_for_path([(3.48, 0.0, 0.0, 0.05)], route, stopped, min_delay=0.2)
+        self.wait_for_path(obstacle_cluster(3.48, 0.0), route, stopped, min_delay=0.2)
         self.assertFalse(self.blocks)
 
         self.configure_segment(3, route)
@@ -371,7 +377,7 @@ class TestPlannerNode(unittest.TestCase):
 
         self.node.create_service(SetBool, '/clear_local', clear)
         self.node.create_service(NavigationTask, '/multi_map_nav/abort_navigation', abort)
-        self.wait_for_path([(0.35, 0.0, 0.0, 0.05)], route,
+        self.wait_for_path(obstacle_cluster(0.35, 0.0), route,
                            lambda path: stopped(path) and ('abort', 9) in recovery)
         self.assertEqual(recovery, [('clear', True), ('abort', 9)])
         self.assertEqual(self.states[-1], 2)
@@ -412,7 +418,7 @@ class TestPlannerNode(unittest.TestCase):
 
         first_event = event(self.make_path([(10.0, 0.0), (10.0, 4.0)]))
         self.wait_for_path([], route, moving, event=first_event)
-        self.wait_for_path([(3.0, 0.0, 0.0, 0.05)], route,
+        self.wait_for_path(obstacle_cluster(3.0, 0.0), route,
                            lambda path: stopped(path) and len(self.replans) > 1,
                            event=first_event)
         self.wait_for_path([], route, stopped, min_delay=0.25, event=first_event)

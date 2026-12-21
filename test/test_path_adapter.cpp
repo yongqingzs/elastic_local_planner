@@ -65,10 +65,30 @@ TEST(PathAdapter, CropsByHeightRadiusAndLowTraversability)
     {{nan, 0, 0}, 0.1}, {{1.0, 0, 0}, nan}};
   Eigen::Isometry3d local = Eigen::Isometry3d::Identity();
   local.translation().x() = -0.5;
-  const auto obstacles = cropObstacles(points, local, {});
+  TerrainFilter filter;
+  filter.min_obstacle_neighbors = 0;
+  const auto obstacles = cropObstacles(points, local, filter);
   ASSERT_EQ(obstacles.size(), 1u);
   EXPECT_TRUE(obstacles.front().position.isApprox(Vec3(0.5, 0, -0.4)));
   EXPECT_DOUBLE_EQ(obstacles.front().intensity, 0.1);
+}
+
+TEST(PathAdapter, RejectsIsolatedObstaclesAndKeepsClustersAcrossCells)
+{
+  const std::vector<TerrainPoint> points{
+    {{1.0, 0.0, 0.0}, 0.05}, {{1.02, 0.0, 0.0}, 0.7},
+    {{-0.19, -0.01, -0.3}, 0.05}, {{-0.17, 0.01, 0.3}, 0.1}};
+  const auto transform = Eigen::Isometry3d::Identity();
+  TerrainFilter filter;
+  const auto obstacles = cropObstacles(points, transform, filter);
+  ASSERT_EQ(obstacles.size(), 2u);
+  EXPECT_TRUE(obstacles[0].position.isApprox(points[2].position));
+  EXPECT_TRUE(obstacles[1].position.isApprox(points[3].position));
+
+  filter.min_obstacle_neighbors = 2;
+  EXPECT_TRUE(cropObstacles(points, transform, filter).empty());
+  filter.neighbor_radius = 0.0;
+  EXPECT_EQ(cropObstacles(points, transform, filter).size(), 3u);
 }
 
 TEST(PathAdapter, CropsSoftCostsByTraversabilityHeightAndRadius)
@@ -109,12 +129,51 @@ TEST(PathAdapter, ProjectsOnSegmentsAndKeepsForwardProgress)
   const auto behind = reference.select({0, 0, 0}, 1.5, 0.2);
   ASSERT_TRUE(behind);
   EXPECT_DOUBLE_EQ(behind->closest_arc, target->closest_arc);
+  const auto clipped = reference.select({2.1, 3.9, 0.5}, 1.5, 0.2);
+  ASSERT_TRUE(clipped);
+  EXPECT_DOUBLE_EQ(clipped->closest_arc, 5.5);
+  EXPECT_FALSE(clipped->reached);
+
   const auto end = reference.select({2.1, 3.9, 0.5}, 1.5, 0.2);
   ASSERT_TRUE(end);
   EXPECT_TRUE(end->reached);
   EXPECT_TRUE(end->position.isApprox(Vec3(2, 4, 0)));
   EXPECT_FALSE(reference.update(path, "other"));
   EXPECT_FALSE(reference.select(Vec3::Zero(), 1.0, 0.2));
+}
+
+TEST(PathAdapter, TracksLocalFloorAndRequiresTerminalHeight)
+{
+  ReferencePath reference;
+  const auto route = makePath({{0, 0, 0}, {0, 5, 0}, {3, 5, 3}, {0, 0, 3}});
+  ASSERT_TRUE(reference.update(route, "odom"));
+
+  const auto start = reference.select({0.1, 0, 0}, 3.0, 0.2);
+  ASSERT_TRUE(start);
+  EXPECT_DOUBLE_EQ(start->closest_arc, 0.0);
+  EXPECT_TRUE(start->position.isApprox(Vec3(0, 3, 0)));
+  EXPECT_FALSE(start->final_approach);
+  EXPECT_FALSE(start->reached);
+
+  const auto wrong_height = reference.select({0, 0, 0}, 20.0, 0.2);
+  ASSERT_TRUE(wrong_height);
+  EXPECT_FALSE(wrong_height->final_approach);
+  EXPECT_FALSE(wrong_height->reached);
+
+  // No compatible projection in the local window. Recover on the upper floor.
+  const auto upper = reference.select({0.3, 0.5, 3}, 3.0, 0.2);
+  ASSERT_TRUE(upper);
+  EXPECT_TRUE(upper->final_approach);
+  EXPECT_FALSE(upper->reached);
+  const auto end = reference.select({0, 0, 3}, 3.0, 0.2);
+  ASSERT_TRUE(end);
+  EXPECT_TRUE(end->final_approach);
+  EXPECT_TRUE(end->reached);
+
+  const auto below_end = reference.select({0, 0, 0}, 3.0, 0.2);
+  ASSERT_TRUE(below_end);
+  EXPECT_FALSE(below_end->final_approach);
+  EXPECT_FALSE(below_end->reached);
 }
 
 TEST(PathAdapter, NearEndpointOfLoopStillTracksTheStart)

@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 #include <example_interfaces/srv/set_bool.hpp>
@@ -29,6 +30,7 @@
 #include "bspline_local_planner/node/motion_block_monitor.hpp"
 #include "bspline_local_planner/node/navigation_goal_state_json.hpp"
 #include "bspline_local_planner/node/path_adapter.hpp"
+#include "bspline_local_planner/node/xy_cell.hpp"
 #include "bspline_local_planner/plan_manage/planner_manager.hpp"
 
 namespace bspline_local_planner
@@ -78,6 +80,16 @@ struct OdometrySample
   Vec3 angular_velocity;
 };
 
+constexpr double obstacle_cell_size = 0.05;
+
+struct TerrainObservation
+{
+  std::int64_t stamp;
+  Vec3 origin;
+  double max_range{0.0};
+  std::unordered_set<XYCell, XYCellHash> obstacle_cells;
+};
+
 struct TerrainSample
 {
   std::int64_t stamp;
@@ -85,6 +97,7 @@ struct TerrainSample
   std::vector<TerrainPoint> points;
   Eigen::Isometry3d world_from_cloud;
   std::string world_frame;
+  std::optional<TerrainObservation> observation;
 };
 
 std::int64_t stampOf(const std_msgs::msg::Header &header)
@@ -133,6 +146,7 @@ public:
     lease_timeout_ = positiveParameter("event_lease_timeout", 1.0);
     horizon_ = positiveParameter("planning_horizon", 3.0);
     goal_tolerance_ = positiveParameter("goal_tolerance", 0.2);
+    max_vertical_distance_ = nonnegativeParameter("max_vertical_distance", 1.2);
     path_spacing_ = positiveParameter("path_sample_spacing", 0.08);
     const double rate = positiveParameter("replan_rate_hz", 10.0);
     replan_period_ = 1.0 / rate;
@@ -145,6 +159,10 @@ public:
     terrain_filter_.max_height = declare_parameter<double>("terrain_max_height", 1.0);
     terrain_filter_.obstacle_height_thresh = declare_parameter<double>("obstacle_height_thresh", 0.2);
     terrain_filter_.cost_traversity_thresh = declare_parameter<double>("cost_traversity_thresh", 1.0);
+    terrain_filter_.min_obstacle_neighbors = declare_parameter<int>("obstacle_min_neighbors", 1);
+    terrain_filter_.neighbor_radius = nonnegativeParameter("obstacle_neighbor_radius", 0.18);
+    dynamic_obstacle_margin_ = nonnegativeParameter("dynamic_obstacle_margin", 0.35);
+    dynamic_obstacle_max_age_ = nonnegativeParameter("dynamic_obstacle_max_age", 0.35);
     require_health_ = declare_parameter<bool>("localization_health_enabled", true);
     health_timeout_ = positiveParameter("localization_health_timeout", 0.2);
     guard_.enabled = declare_parameter<bool>("dynamic_safety_guard_enabled", false);
@@ -164,8 +182,8 @@ public:
     abort_enabled_ = declare_parameter<bool>("motion_block_abort_enabled", false);
     const bool publish_crop = declare_parameter<bool>("publish_cloud_crop", false);
     GridMapParameters grid;
-    grid.resolution = positiveParameter("map_resolution", 0.12);
-    grid.robot_radius = positiveParameter("inflation_radius", 0.28);
+    grid.resolution = positiveParameter("map_resolution", 0.08);
+    grid.robot_radius = positiveParameter("inflation_radius", 0.22);
     const double vehicle_length = positiveParameter("vehicle_length", 1.0);
     const double vehicle_width = positiveParameter("vehicle_width", 0.47);
     const double padding = declare_parameter<double>("footprint_padding", 0.0);
@@ -178,6 +196,11 @@ public:
     grid.robot_max_height = 0.0;
     grid.min_bound = {-terrain_filter_.radius, -terrain_filter_.radius, -grid.resolution / 2};
     grid.max_bound = {terrain_filter_.radius, terrain_filter_.radius, grid.resolution / 2};
+    // Keep a voxel boundary just behind the rear bumper so a point grazing
+    // that edge is less likely to occupy a voxel inside the starting footprint.
+    const double rear_edge = -footprint_length_ / 2.0 - 0.1 * grid.resolution;
+    grid.min_bound.x() = rear_edge -
+        std::ceil((rear_edge + terrain_filter_.radius) / grid.resolution) * grid.resolution;
     usable_radius_ = terrain_filter_.radius - 0.5 * std::hypot(footprint_length_, footprint_width_) -
         std::sqrt(2.0) * grid.resolution;
     if (world_frame_.empty() || body_frame_.empty() || world_frame_ == body_frame_ ||
@@ -245,6 +268,14 @@ private:
     const double value = declare_parameter<double>(name, default_value);
     if (!std::isfinite(value) || value <= 0)
       throw std::invalid_argument(name + " must be finite and positive");
+    return value;
+  }
+
+  double nonnegativeParameter(const std::string &name, double default_value)
+  {
+    const double value = declare_parameter<double>(name, default_value);
+    if (!std::isfinite(value) || value < 0)
+      throw std::invalid_argument(name + " must be finite and non-negative");
     return value;
   }
 
@@ -478,6 +509,7 @@ private:
     terrain_reset_stamp_ = stamp;
     pending_cloud_.reset();
     terrain_.reset();
+    previous_observation_.reset();
     map_->reset();
     planner_->resetTrajectories();
     event_deviation_since_.reset();
@@ -531,6 +563,7 @@ private:
     {
       odometry_.clear();
       terrain_.reset();
+      previous_observation_.reset();
     }
     if (!odometry_.empty() && stamp <= odometry_.back().stamp)
       return;
@@ -555,26 +588,27 @@ private:
         (terrain_ && stamp <= terrain_->stamp))
       return;
 
-    Eigen::Isometry3d world_from_cloud = Eigen::Isometry3d::Identity();
-    if (cloud->header.frame_id != odom.world_frame)
+    const bool in_world = cloud->header.frame_id == odom.world_frame;
+    if (!in_world && (cloud->header.frame_id.empty() ||
+        (cloud->header.frame_id != body_frame_ && cloud->header.frame_id != odom.child_frame)))
     {
-      if (cloud->header.frame_id.empty() ||
-          (cloud->header.frame_id != body_frame_ && cloud->header.frame_id != odom.child_frame))
-      {
-        terrain_.reset();
-        return;
-      }
+      terrain_.reset();
+      return;
+    }
+    Eigen::Isometry3d world_from_body_at_cloud = odom.world_from_body;
+    if (!in_world || dynamic_obstacle_margin_ > 0.0)
+    {
       const auto after = std::lower_bound(odometry_.begin(), odometry_.end(), stamp,
           [](const OdometrySample &sample, std::int64_t time) { return sample.stamp < time; });
       if (after == odometry_.begin() || after == odometry_.end())
       {
         const auto &nearest = after == odometry_.end() ? odometry_.back() : *after;
-        if (std::abs(stamp - nearest.stamp) * 1e-9 > odom_timeout_)
+        if (!in_world && std::abs(stamp - nearest.stamp) * 1e-9 > odom_timeout_)
         {
           terrain_.reset();
           return;
         }
-        world_from_cloud = nearest.world_from_body;
+        world_from_body_at_cloud = nearest.world_from_body;
       }
       else
       {
@@ -582,17 +616,93 @@ private:
         const double fraction = static_cast<double>(stamp - before.stamp) / (after->stamp - before.stamp);
         const Eigen::Quaterniond from(before.world_from_body.linear());
         const Eigen::Quaterniond to(after->world_from_body.linear());
-        world_from_cloud.linear() = from.slerp(fraction, to).toRotationMatrix();
-        world_from_cloud.translation() = (1 - fraction) * before.world_from_body.translation() +
+        world_from_body_at_cloud.linear() = from.slerp(fraction, to).toRotationMatrix();
+        world_from_body_at_cloud.translation() = (1 - fraction) * before.world_from_body.translation() +
             fraction * after->world_from_body.translation();
       }
     }
     auto points = readTerrain(*cloud);
-    if (points)
-      terrain_ = TerrainSample{stamp, cloud_received_, std::move(*points), world_from_cloud,
-                               odom.world_frame};
-    else
+    if (!points)
+    {
       terrain_.reset();
+      return;
+    }
+    const Eigen::Isometry3d world_from_cloud = in_world ? Eigen::Isometry3d::Identity() :
+        world_from_body_at_cloud;
+    previous_observation_ = terrain_ ? std::move(terrain_->observation) : std::nullopt;
+    terrain_ = TerrainSample{stamp, cloud_received_, std::move(*points), world_from_cloud,
+                             odom.world_frame, std::nullopt};
+    if (dynamic_obstacle_margin_ > 0.0)
+    {
+      const auto world_from_level = worldFromLevelBody(world_from_body_at_cloud);
+      auto &observation = terrain_->observation.emplace();
+      observation.stamp = stamp;
+      observation.origin = world_from_level.translation();
+      const Eigen::Isometry3d level_from_cloud = world_from_level.inverse() * world_from_cloud;
+      for (const auto &point : terrain_->points)
+      {
+        const Vec3 local = level_from_cloud * point.position;
+        observation.max_range = std::max(observation.max_range, local.norm());
+      }
+      observation.max_range = std::min(observation.max_range, terrain_filter_.radius);
+      const auto obstacles = cropObstacles(terrain_->points, level_from_cloud, terrain_filter_);
+      observation.obstacle_cells.reserve(obstacles.size());
+      for (const auto &obstacle : obstacles)
+      {
+        const Vec3 world = world_from_level * obstacle.position;
+        observation.obstacle_cells.insert(xyCell(world.x(), world.y(), obstacle_cell_size));
+      }
+    }
+  }
+
+  std::vector<Vec3> addDynamicObstacleMargin(const std::vector<TerrainPoint> &obstacles,
+                                             const Eigen::Isometry3d &world_from_planning,
+                                             std::vector<Vec3> &occupied) const
+  {
+    if (!previous_observation_ || !terrain_->observation)
+      return {};
+    const auto &previous = *previous_observation_;
+    const double age = (terrain_->stamp - previous.stamp) * 1e-9;
+    const double observed_range = previous.max_range - 0.5;
+    if (age <= 0.0 || age > dynamic_obstacle_max_age_ || observed_range <= 0.0)
+      return {};
+
+    const double resolution = map_->getResolution();
+    const double radius = std::min(dynamic_obstacle_margin_, 2.0 * terrain_filter_.radius);
+    const int cells = static_cast<int>(radius / resolution);
+    std::vector<Eigen::Vector2d> offsets;
+    for (int dx = -cells; dx <= cells; ++dx)
+      for (int dy = -cells; dy <= cells; ++dy)
+      {
+        const Eigen::Vector2d offset(dx * resolution, dy * resolution);
+        if ((dx != 0 || dy != 0) && offset.squaredNorm() <= radius * radius)
+          offsets.push_back(offset);
+      }
+
+    std::vector<Vec3> moving;
+    for (const auto &obstacle : obstacles)
+    {
+      const Vec3 world = world_from_planning * obstacle.position;
+      if ((world - previous.origin).squaredNorm() >= observed_range * observed_range)
+        continue;
+      const auto [x, y] = xyCell(world.x(), world.y(), obstacle_cell_size);
+      bool seen = false;
+      for (int dx = -1; dx <= 1 && !seen; ++dx)
+        for (int dy = -1; dy <= 1 && !seen; ++dy)
+          seen = previous.obstacle_cells.count({x + dx, y + dy}) != 0;
+      if (seen)
+        continue;
+
+      moving.emplace_back(obstacle.position.x(), obstacle.position.y(), 0.0);
+      for (const auto &offset : offsets)
+      {
+        const Eigen::Vector2d extra = obstacle.position.head<2>() + offset;
+        if (std::abs(extra.x()) > footprint_length_ / 2.0 + 0.05 ||
+            std::abs(extra.y()) > footprint_width_ / 2.0 + 0.05)
+          occupied.emplace_back(extra.x(), extra.y(), 0.0);
+      }
+    }
+    return moving;
   }
 
   void publishCrop(const std::vector<TerrainPoint> &obstacles, const std_msgs::msg::Header &header,
@@ -937,7 +1047,8 @@ private:
       adapted_path_ = active_path;
     }
     const double tolerance = configured_ ? config_.terminal_xy_tolerance : goal_tolerance_;
-    const auto target = reference.select(odom.world_from_body.translation(), horizon_, tolerance);
+    const auto target = reference.select(odom.world_from_body.translation(), horizon_, tolerance,
+                                         max_vertical_distance_);
     if (!target)
     {
       resetBlockage();
@@ -957,8 +1068,16 @@ private:
     }
     if (state_ != NavigationState::SUCCEEDED)
       setState(NavigationState::RUNNING);
+    auto follower_goal = terminal;
+    if (!target->final_approach)
+    {
+      follower_goal.header.stamp = header.stamp;
+      follower_goal.pose.position.x = target->position.x();
+      follower_goal.pose.position.y = target->position.y();
+      follower_goal.pose.position.z = target->position.z();
+    }
     goal_state_pub_->publish(String().set__data(encodeGoalState(
-        {config_.task_id, config_.segment_id, terminal, target->final_approach})));
+        {config_.task_id, config_.segment_id, follower_goal, target->final_approach})));
     if (!terrainFresh(odom))
     {
       resetBlockage();
@@ -980,8 +1099,9 @@ private:
     else
       event_deviation_since_.reset();
 
-    const bool at_terminal = target->final_approach &&
-        (terminal_transform->translation() - odom.world_from_body.translation()).head<2>().norm() <= tolerance;
+    const Vec3 terminal_offset = terminal_transform->translation() - odom.world_from_body.translation();
+    const bool at_terminal = target->final_approach && terminal_offset.head<2>().norm() <= tolerance &&
+        std::abs(terminal_offset.z()) <= max_vertical_distance_;
     bool aligning_yaw = false;
     if (at_terminal)
     {
@@ -1011,6 +1131,16 @@ private:
     // When recovering far from a route, keep the connector inside observed terrain.
     if (distance > horizon_)
       goal *= horizon_ / distance;
+    const auto corridor = reference.corridor(horizon_);
+    if (!corridor.empty() && std::abs(corridor.front().z() - corridor.back().z()) > 0.2)
+    {
+      // Track the bends more closely while climbing so a long planar
+      // shortcut cannot leave the robot below the approaching floor.
+      goal = planning_from_world * reference.corridor(std::min(horizon_, 1.0)).back();
+      goal.z() = 0.0;
+      if (goal.norm() > horizon_)
+        goal *= horizon_ / goal.norm();
+    }
     const Eigen::Isometry3d planning_from_cloud = planning_from_world * terrain_->world_from_cloud;
     const auto obstacles = cropObstacles(terrain_->points, planning_from_cloud, terrain_filter_);
     publishCrop(obstacles, header, odom.world_from_body.inverse() * world_from_planning);
@@ -1020,6 +1150,11 @@ private:
       occupied.emplace_back(obstacle.position.x(), obstacle.position.y(), 0.0);
     map_->reset();
     map_->insertPointCloud(occupied);
+    const bool current_motion_free = isCurrentMotionFree(odom, planning_from_world);
+    std::vector<Vec3> dynamic_occupied;
+    const auto moving_obstacles = addDynamicObstacleMargin(obstacles, world_from_planning,
+                                                          dynamic_occupied);
+    map_->insertPointCloud(dynamic_occupied);
     const double cost_threshold = terrain_filter_.cost_traversity_thresh;
     const double cost_range = cost_threshold - terrain_filter_.obstacle_height_thresh;
     if (traversability_cost_weight_ > 0.0 && cost_range > 0.0)
@@ -1049,8 +1184,7 @@ private:
     {
       output = followReference(header, reference, planning_from_world);
     }
-    else if (map_->getInflateOccupancy(Vec3::Zero()) == 0 &&
-             isCurrentMotionFree(odom, planning_from_world))
+    else if (map_->getInflateOccupancy(Vec3::Zero()) == 0 && current_motion_free)
     {
       const auto check = [&](const UniformBspline &spline) {
         auto candidate = sampleBodyPath(spline, Eigen::Isometry3d::Identity(), header, path_spacing_);
@@ -1068,7 +1202,56 @@ private:
         published_goal = candidate;
         return true;
       };
-      if (!tryGoal(goal) && intermediate)
+      const bool sharply_off_heading = goal.x() < 0.0 || std::abs(std::atan2(goal.y(), goal.x())) > 1.2;
+      const auto pullOut = [&]() {
+        const double bias = std::copysign(0.2, goal.y());
+        for (const double forward : {0.8, 0.6, 0.45})
+          if (tryGoal({forward, 0.0, 0.0}) || tryGoal({forward, bias, 0.0}) ||
+              tryGoal({forward, -bias, 0.0}))
+            break;
+      };
+      // Avoid asking the follower to start reversing into a nearby rear wall.
+      const bool rear_obstacle = sharply_off_heading &&
+          std::any_of(obstacles.begin(), obstacles.end(), [&](const TerrainPoint &obstacle) {
+            return obstacle.position.x() < 0.0 &&
+                obstacle.position.x() >= -footprint_length_ / 2.0 - 2.0 * map_->getResolution() &&
+                std::abs(obstacle.position.y()) <= footprint_width_ / 2.0 + 2.0 * map_->getResolution();
+          });
+      if (rear_obstacle)
+        pullOut();
+
+      if (output.poses.empty() && intermediate && !moving_obstacles.empty())
+      {
+        const Vec3 ahead = goal.normalized();
+        const Vec3 left(-ahead.y(), ahead.x(), 0.0);
+        double lateral_sum = 0.0;
+        int nearby = 0;
+        for (const auto &obstacle : moving_obstacles)
+        {
+          const double along = obstacle.dot(ahead);
+          const double lateral = obstacle.dot(left);
+          if (along > 0.0 && along < horizon_ + 0.5 &&
+              std::abs(lateral) < footprint_width_ / 2.0 + 2.0 * dynamic_obstacle_margin_)
+          {
+            lateral_sum += lateral;
+            ++nearby;
+          }
+        }
+        if (nearby > 0)
+        {
+          // Start the detour before the obstacle enters the nominal lookahead.
+          const double route_lateral = corridor.empty() ? 0.0 :
+              left.dot(planning_from_world * corridor.front());
+          const double side = std::abs(route_lateral) > map_->getResolution() ?
+              -std::copysign(1.0, route_lateral) : -std::copysign(1.0, lateral_sum);
+          const double offset = footprint_width_ + 2.0 * dynamic_obstacle_margin_;
+          // Give the follower room to shed forward speed as it turns away.
+          const double setback = std::min(distance, map_->getResolution());
+          if (!tryGoal(-setback * ahead + side * offset * left) && side * left.x() > 0.5)
+            pullOut();
+        }
+      }
+      if (output.poses.empty() && !tryGoal(goal) && intermediate)
       {
         // Keep the original forward lookahead and try both sides of the route.
         // A free target cell alone says nothing about the approaching footprint.
@@ -1079,6 +1262,8 @@ private:
           if (tryGoal(goal - offset * lateral) || tryGoal(goal + offset * lateral))
             break;
       }
+      if (output.poses.empty() && sharply_off_heading && !rear_obstacle)
+        pullOut();
     }
 
     auto world_header = header;
@@ -1144,6 +1329,7 @@ private:
   std::string world_frame_, body_frame_;
   double terrain_timeout_, odom_timeout_, lease_timeout_, horizon_, goal_tolerance_, path_spacing_;
   double usable_radius_, footprint_length_, footprint_width_;
+  double max_vertical_distance_, dynamic_obstacle_margin_, dynamic_obstacle_max_age_;
   double replan_period_;
   TerrainFilter terrain_filter_;
   double traversability_cost_weight_;
@@ -1153,6 +1339,7 @@ private:
   Cloud::ConstSharedPtr pending_cloud_;
   Clock::time_point cloud_received_{};
   std::optional<TerrainSample> terrain_;
+  std::optional<TerrainObservation> previous_observation_;
   EventPathState event_path_;
   Path::ConstSharedPtr global_path_, adapted_path_;
   std::string adapted_frame_;
