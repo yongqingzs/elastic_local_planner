@@ -7,6 +7,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -153,6 +154,7 @@ public:
     const auto period = std::chrono::duration<double>(replan_period_);
     if (period.count() < 1e-9 || period.count() > 3600.0)
       throw std::invalid_argument("replan_rate_hz is outside the timer range");
+    min_replan_period_ = nonnegativeParameter("min_replan_period", 0.05);
 
     terrain_filter_.radius = positiveParameter("local_map_radius", 5.0);
     terrain_filter_.min_height = declare_parameter<double>("terrain_min_height", -1.0);
@@ -238,6 +240,8 @@ public:
         [this](Cloud::ConstSharedPtr message) {
           pending_cloud_ = std::move(message);
           cloud_received_ = Clock::now();
+          if (!odometry_.empty() && stampOf(pending_cloud_->header) <= odometry_.back().stamp)
+            maybeTriggerEventReplan();
         });
     plan_sub_ = create_subscription<Path>("/plan", 5,
         [this](Path::ConstSharedPtr message) {
@@ -259,7 +263,11 @@ public:
     if (publish_crop)
       crop_pub_ = create_publisher<Cloud>("/planner_cloud_crop", rclcpp::SensorDataQoS());
     createContractInterfaces(guard_topic);
-    timer_ = create_wall_timer(period, [this] { replan(); });
+    timer_ = create_wall_timer(period, [this] {
+      if (!last_replan_time_ ||
+          Clock::now() - *last_replan_time_ >= std::chrono::duration<double>(replan_period_))
+        replan();
+    });
   }
 
 private:
@@ -575,6 +583,8 @@ private:
     while (odometry_.size() > 1 &&
            (odometry_.size() > 512 || (stamp - odometry_.front().stamp) * 1e-9 > odom_timeout_))
       odometry_.pop_front();
+    if (pending_cloud_ && stampOf(pending_cloud_->header) <= stamp)
+      maybeTriggerEventReplan();
   }
 
   void updateTerrain(const OdometrySample &odom, std::int64_t now_stamp, Clock::time_point tick)
@@ -1297,12 +1307,20 @@ private:
     return output;
   }
 
+  void maybeTriggerEventReplan()
+  {
+    if (!last_replan_time_ ||
+        Clock::now() - *last_replan_time_ >= std::chrono::duration<double>(min_replan_period_))
+      replan();
+  }
+
   void replan()
   {
+    const auto tick = Clock::now();
+    last_replan_time_ = tick;
     std_msgs::msg::Header header;
     header.stamp = now();
     header.frame_id = body_frame_;
-    const auto tick = Clock::now();
     try
     {
       const auto output = planCycle(header, tick);
@@ -1330,7 +1348,8 @@ private:
   double terrain_timeout_, odom_timeout_, lease_timeout_, horizon_, goal_tolerance_, path_spacing_;
   double usable_radius_, footprint_length_, footprint_width_;
   double max_vertical_distance_, dynamic_obstacle_margin_, dynamic_obstacle_max_age_;
-  double replan_period_;
+  double replan_period_, min_replan_period_;
+  std::optional<Clock::time_point> last_replan_time_;
   TerrainFilter terrain_filter_;
   double traversability_cost_weight_;
   LocalGridMap::Ptr map_;

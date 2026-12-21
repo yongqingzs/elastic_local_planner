@@ -31,6 +31,9 @@ def obstacle_cluster(x, y):
     return [(x, y, 0.0, 0.05), (x, y + 0.01, 0.0, 0.05)]
 
 
+EVENT_REPLAN_NAMESPACE = '/event_replan_smoke'
+
+
 def generate_test_description():
     params = FilePath(get_package_share_directory('elastic_local_planner'))
     planner = Node(
@@ -53,7 +56,31 @@ def generate_test_description():
         arguments=['--ros-args', '--log-level', 'elastic_local_planner_node:=debug'],
         output='screen',
     )
-    return LaunchDescription([planner, ReadyToTest()]), {'planner': planner}
+    event_planner = Node(
+        package='elastic_local_planner',
+        executable='elastic_local_planner_node',
+        name='event_replan_smoke_planner',
+        remappings=[(name, EVENT_REPLAN_NAMESPACE + name) for name in (
+            '/odometry_horizon', '/terrain_map', '/plan', '/local_path',
+            '/local_goal', '/local_goal_body', '/local_planner/turn_path_preview',
+            '/localization_health', '/localization_reset', '/robot_gait_state',
+            '/multi_map_nav/event_plan', '/multi_map_nav/event_path_lease',
+            '/local_planner/navigation_state', '/local_planner/goal_state',
+            '/local_planner/motion_block_state', '/local_planner/replan_request',
+            '/navigation/obstacle_policy_state', '/intent_safety_guard/stop_request',
+            '/local_planner/configure', '/navigation/set_obstacle_policy',
+            '/local_planner/enable_event_replanning', '/local_planner/quiesce',
+            '/local_planner/finish',
+        )],
+        parameters=[{
+            'replan_rate_hz': 1.0,
+            'odom_timeout': 3.0,
+            'terrain_timeout': 3.0,
+            'localization_health_enabled': False,
+        }],
+        output='screen',
+    )
+    return LaunchDescription([planner, event_planner, ReadyToTest()]), {'planner': planner}
 
 
 class TestPlannerNode(unittest.TestCase):
@@ -117,6 +144,11 @@ class TestPlannerNode(unittest.TestCase):
                 KeyValue(key=key, value=value) for key, value in values.items()])
             self.health.publish(DiagnosticArray(header=Header(stamp=stamp), status=[status]))
         self.guard.publish(Bool(data=self.allow_motion))
+        self.odom.publish(self.make_odometry(stamp, at_goal))
+        if points is not None:
+            self.terrain.publish(self.make_cloud(stamp, points))
+
+    def make_odometry(self, stamp, at_goal=False):
         odom = Odometry()
         odom.header.stamp = stamp
         odom.header.frame_id = 'odom'
@@ -126,9 +158,10 @@ class TestPlannerNode(unittest.TestCase):
         odom.pose.pose.orientation.z = math.sqrt(0.5)
         odom.pose.pose.orientation.w = math.sqrt(0.5)
         odom.twist.twist.linear.x = self.forward_velocity
-        self.odom.publish(odom)
-        if points is None:
-            return
+        return odom
+
+    @staticmethod
+    def make_cloud(stamp, points):
         cloud = PointCloud2()
         cloud.header.stamp = stamp
         cloud.header.frame_id = 'horizon'
@@ -141,7 +174,7 @@ class TestPlannerNode(unittest.TestCase):
         cloud.point_step = 16
         cloud.row_step = cloud.point_step * cloud.width
         cloud.data = b''.join(struct.pack('<ffff', *point) for point in points)
-        self.terrain.publish(cloud)
+        return cloud
 
     def make_path(self, points):
         route = Path()
@@ -186,6 +219,53 @@ class TestPlannerNode(unittest.TestCase):
             across = -dx * math.sin(yaw) + dy * math.cos(yaw)
             self.assertTrue(abs(along) > 0.5 or abs(across) > 0.235, (along, across))
             self.assertEqual(pose.header, path.header)
+
+    def test_event_replan_waits_for_aligned_odometry(self):
+        prefix = EVENT_REPLAN_NAMESPACE
+        odom_pub = self.node.create_publisher(
+            Odometry, prefix + '/odometry_horizon', qos_profile_sensor_data)
+        terrain_pub = self.node.create_publisher(
+            PointCloud2, prefix + '/terrain_map', qos_profile_sensor_data)
+        plan_pub = self.node.create_publisher(Path, prefix + '/plan', 5)
+        paths = deque()
+        path_sub = self.node.create_subscription(
+            Path, prefix + '/local_path', lambda path: paths.append(path), 5)
+        now = self.node.get_clock().now
+
+        def spin_for(duration, ready):
+            deadline = time.monotonic() + duration
+            while not ready() and (remaining := deadline - time.monotonic()) > 0:
+                rclpy.spin_once(self.node, timeout_sec=min(0.02, remaining))
+            return bool(ready())
+
+        publishers = (odom_pub, terrain_pub, plan_pub)
+        self.assertTrue(spin_for(3.0, lambda: path_sub.get_publisher_count() and
+                                 all(pub.get_subscription_count() for pub in publishers)))
+
+        plan_pub.publish(self.make_path([(10.0, 0.0), (10.0, 4.0)]))
+        paths.clear()
+        self.assertTrue(spin_for(2.0, lambda: paths), 'No baseline watchdog output')
+        paths.clear()
+
+        # Synchronize with a watchdog tick and leave room for the event throttle.
+        aligned_stamp = now().to_msg()
+        odom_pub.publish(self.make_odometry(aligned_stamp))
+        self.assertFalse(spin_for(0.08, lambda: paths))
+        terrain_pub.publish(self.make_cloud(aligned_stamp, []))
+        self.assertTrue(spin_for(0.25, lambda: paths), 'Aligned terrain did not trigger a replan')
+        self.assertGreater(len(paths.popleft().poses), 2)
+        self.assertFalse(spin_for(0.08, lambda: paths))
+
+        ahead_stamp = now().to_msg()
+        terrain_pub.publish(self.make_cloud(ahead_stamp, obstacle_cluster(0.35, 0.0)))
+        self.assertFalse(spin_for(0.12, lambda: paths), 'Terrain triggered before matching odometry')
+        odom_pub.publish(self.make_odometry(ahead_stamp))
+        self.assertTrue(spin_for(0.25, lambda: paths), 'Matching odometry did not trigger a replan')
+        self.assertFalse(paths.popleft().poses)
+
+        terrain_pub.publish(self.make_cloud(now().to_msg(), []))
+        self.assertTrue(spin_for(2.5, lambda: paths), 'Watchdog did not process buffered terrain')
+        self.assertGreater(len(paths.popleft().poses), 2)
 
     def test_inputs_detour_and_safe_stop(self):
         route = self.make_path([(10.0, 0.0), (10.0, 4.0)])

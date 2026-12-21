@@ -6,8 +6,9 @@ elastic_local_planner_node:
     body_frame_id: body
 
     replan_rate_hz: 10.0
+    min_replan_period: 0.05
     # Limits on both header age and time since reception (seconds).
-    terrain_timeout: 0.3
+    terrain_timeout: 0.4
     odom_timeout: 0.5
     event_lease_timeout: 1.0
 
