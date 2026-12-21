@@ -5,11 +5,11 @@
 
 #include <gtest/gtest.h>
 
-#include "bspline_local_planner/node/motion_block_monitor.hpp"
-#include "bspline_local_planner/node/event_path_state.hpp"
-#include "bspline_local_planner/node/path_adapter.hpp"
+#include "elastic_local_planner/node/motion_block_monitor.hpp"
+#include "elastic_local_planner/node/event_path_state.hpp"
+#include "elastic_local_planner/node/path_adapter.hpp"
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 namespace
 {
@@ -287,12 +287,12 @@ TEST(EventPathState, WaitingStoppingAndNewOwnershipRejectOldRevisions)
 }
 
 }  // namespace
-}  // namespace bspline_local_planner
+}  // namespace elastic_local_planner
 
 TEST(MotionBlockMonitor, ConfirmsFailuresAndResetsProgress)
 {
-  bspline_local_planner::MotionBlockMonitor monitor;
-  using Block = bspline_local_planner::MotionBlock;
+  elastic_local_planner::MotionBlockMonitor monitor;
+  using Block = elastic_local_planner::MotionBlock;
   EXPECT_EQ(monitor.observe(0, 0, 0, false), Block::NONE);
   EXPECT_EQ(monitor.observe(2, 0, 0, false), Block::NONE);
   EXPECT_EQ(monitor.observe(3, 0, 0, false), Block::NO_PATH);

@@ -4,10 +4,10 @@
 
 #include <functional>
 
-#include "bspline_local_planner/bspline_opt/bspline_optimizer.h"
-#include "bspline_local_planner/plan_manage/plan_container.hpp"
+#include "elastic_local_planner/bspline_opt/bspline_optimizer.h"
+#include "elastic_local_planner/plan_manage/plan_container.hpp"
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 class PlannerManager
@@ -66,4 +66,4 @@ private:
   LocalTrajData local_;
 };
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

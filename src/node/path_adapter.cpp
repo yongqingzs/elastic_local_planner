@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "bspline_local_planner/node/path_adapter.hpp"
+#include "elastic_local_planner/node/path_adapter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,9 +9,9 @@
 #include <string_view>
 #include <unordered_map>
 
-#include "bspline_local_planner/node/xy_cell.hpp"
+#include "elastic_local_planner/node/xy_cell.hpp"
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 namespace
 {
@@ -413,4 +413,4 @@ nav_msgs::msg::Path sampleBodyPath(const UniformBspline &spline,
   return path;
 }
 
-}  // namespace bspline_local_planner
+}  // namespace elastic_local_planner

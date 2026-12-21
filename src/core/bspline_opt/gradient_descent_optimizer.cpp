@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
-#include "bspline_local_planner/bspline_opt/gradient_descent_optimizer.h"
+#include "elastic_local_planner/bspline_opt/gradient_descent_optimizer.h"
 
 #include <algorithm>
 #include <cmath>
 #include <utility>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 GradientDescentOptimizer::RESULT
@@ -69,4 +69,4 @@ GradientDescentOptimizer::optimize(Eigen::VectorXd &x_init_optimal, double &opt_
   return REACH_MAX_ITERATION;
 }
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

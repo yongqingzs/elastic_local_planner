@@ -3,7 +3,7 @@
 
 #include <cmath>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 struct DynamicSafetyGate
@@ -43,4 +43,4 @@ struct DynamicSafetyGate
 
 };
 
-}  // namespace bspline_local_planner
+}  // namespace elastic_local_planner

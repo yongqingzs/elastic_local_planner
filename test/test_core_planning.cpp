@@ -7,9 +7,9 @@
 
 #include <gtest/gtest.h>
 
-#include "bspline_local_planner/plan_manage/planner_manager.hpp"
+#include "elastic_local_planner/plan_manage/planner_manager.hpp"
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 namespace
 {
@@ -338,4 +338,4 @@ TEST_F(CorePlanning, EmergencyStopHoldsPositionAndFailedSearchClearsPath)
 }
 
 } // namespace
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

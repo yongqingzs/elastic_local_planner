@@ -272,9 +272,9 @@ def main():
         parser.error('choose a nonnegative start and lag compensation and a positive duration')
 
     from ament_index_python.packages import get_package_share_directory
-    config = args.config or Path(get_package_share_directory('bspline_local_planner')) / (
-        'config/bspline_local_planner.yaml')
-    params = yaml.safe_load(config.read_text())['bspline_local_planner_node']['ros__parameters']
+    config = args.config or Path(get_package_share_directory('elastic_local_planner')) / (
+        'config/elastic_local_planner.yaml')
+    params = yaml.safe_load(config.read_text())['elastic_local_planner_node']['ros__parameters']
     name = args.bag.resolve().name
     if name == 'bag':
         name = args.bag.resolve().parent.name

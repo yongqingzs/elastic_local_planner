@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
-#include "bspline_local_planner/plan_manage/planner_manager.hpp"
+#include "elastic_local_planner/plan_manage/planner_manager.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 namespace
 {
@@ -302,4 +302,4 @@ std::vector<Vec3> PlannerManager::sampleLocalPath(double time_step) const
   return samplePath(local_.position, time_step);
 }
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

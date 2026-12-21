@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
-#include "bspline_local_planner/plan_env/local_grid_map.hpp"
+#include "elastic_local_planner/plan_env/local_grid_map.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
-#include "bspline_local_planner/plan_env/raycast.h"
+#include "elastic_local_planner/plan_env/raycast.h"
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 LocalGridMap::LocalGridMap(const GridMapParameters &parameters)
@@ -337,4 +337,4 @@ bool LocalGridMap::isFootprintFree(const Eigen::Vector2d &center, double yaw,
   return true;
 }
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
-#include "bspline_local_planner/bspline_opt/uniform_bspline.h"
+#include "elastic_local_planner/bspline_opt/uniform_bspline.h"
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
   UniformBspline::UniformBspline(const Eigen::MatrixXd &points, const int &order,
@@ -375,4 +375,4 @@ namespace bspline_local_planner
     mean_a = mean_acc;
     max_a = max_acc;
   }
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

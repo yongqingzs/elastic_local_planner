@@ -22,9 +22,9 @@ from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Header
 
-PACKAGE = 'bspline_local_planner'
+PACKAGE = 'elastic_local_planner'
 NS = 10**9
-ARTIFACTS = Path(__file__).resolve().parents[3] / 'analysis/bspline_local_planner_eval'
+ARTIFACTS = Path(__file__).resolve().parents[3] / 'analysis/elastic_local_planner_eval'
 
 
 def stamp(ns):
@@ -38,13 +38,13 @@ def nanoseconds(value):
 
 def planner_command(config, *parameters, debug=False):
     prefix = Path(get_package_prefix(PACKAGE))
-    config = config or Path(get_package_share_directory(PACKAGE)) / 'config/bspline_local_planner.yaml'
-    command = [str(prefix / 'lib' / PACKAGE / 'bspline_local_planner_node'),
+    config = config or Path(get_package_share_directory(PACKAGE)) / 'config/elastic_local_planner.yaml'
+    command = [str(prefix / 'lib' / PACKAGE / 'elastic_local_planner_node'),
                '--ros-args', '--params-file', str(config), '-p', 'use_sim_time:=true']
     for parameter in parameters:
         command.extend(('-p', parameter))
     if debug:
-        command.extend(('--log-level', 'bspline_local_planner_node:=debug'))
+        command.extend(('--log-level', 'elastic_local_planner_node:=debug'))
     return command
 
 

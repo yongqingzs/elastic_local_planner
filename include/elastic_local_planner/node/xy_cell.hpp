@@ -5,7 +5,7 @@
 #include <functional>
 #include <utility>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 using XYCell = std::pair<double, double>;
@@ -25,4 +25,4 @@ struct XYCellHash
   }
 };
 
-}  // namespace bspline_local_planner
+}  // namespace elastic_local_planner

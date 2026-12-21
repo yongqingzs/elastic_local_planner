@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
-#ifndef BSPLINE_LOCAL_PLANNER_GRADIENT_DESCENT_OPTIMIZER_H
-#define BSPLINE_LOCAL_PLANNER_GRADIENT_DESCENT_OPTIMIZER_H
+#ifndef ELASTIC_LOCAL_PLANNER_GRADIENT_DESCENT_OPTIMIZER_H
+#define ELASTIC_LOCAL_PLANNER_GRADIENT_DESCENT_OPTIMIZER_H
 
 #include <Eigen/Eigen>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 
@@ -50,6 +50,6 @@ private:
   objfunDef objfun_;
 };
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner
 
 #endif

@@ -10,7 +10,7 @@
 
 #include <Eigen/Core>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 struct GridMapParameters
@@ -97,4 +97,4 @@ private:
   std::unordered_set<std::size_t> occupied_;
 };
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

@@ -5,10 +5,10 @@
 #include <chrono>
 #include <cstdint>
 
-#include "bspline_local_planner/bspline_opt/uniform_bspline.h"
-#include "bspline_local_planner/traj_utils/polynomial_traj.h"
+#include "elastic_local_planner/bspline_opt/uniform_bspline.h"
+#include "elastic_local_planner/traj_utils/polynomial_traj.h"
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 struct PlanParameters
@@ -37,4 +37,4 @@ struct LocalTrajData
   std::chrono::steady_clock::time_point start_time;
 };
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

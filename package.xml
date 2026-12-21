@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <package format="3">
-  <name>bspline_local_planner</name>
+  <name>elastic_local_planner</name>
   <version>0.1.0</version>
   <description>Standalone B-spline local planning and voxel occupancy mapping.</description>
   <maintainer email="maintainers@example.com">B-spline Local Planner Maintainers</maintainer>

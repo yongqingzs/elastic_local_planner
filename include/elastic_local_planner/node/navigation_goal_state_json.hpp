@@ -6,7 +6,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <nlohmann/json.hpp>
 
-namespace bspline_local_planner {
+namespace elastic_local_planner {
 
 struct GoalState {
   uint64_t task_id = 0;
@@ -26,4 +26,4 @@ inline std::string encodeGoalState(const GoalState& state) {
           {"position", {p.x, p.y, p.z}}, {"orientation", {q.x, q.y, q.z, q.w}}}}}.dump();
 }
 
-}  // namespace bspline_local_planner
+}  // namespace elastic_local_planner

@@ -4,7 +4,7 @@
 
 #include <Eigen/Core>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 // Voxel traversal in grid coordinates, including the start and end cells.
@@ -20,4 +20,4 @@ private:
   bool active_{false};
 };
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

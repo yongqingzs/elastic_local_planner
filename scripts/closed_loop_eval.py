@@ -353,9 +353,9 @@ def main():
     parser.add_argument('--output-dir', type=Path, default=ARTIFACTS)
     parser.add_argument('--trace', action='store_true', help='write per-tick trajectory CSVs')
     args = parser.parse_args()
-    config = args.config or Path(get_package_share_directory('bspline_local_planner')) / (
-        'config/bspline_local_planner.yaml')
-    params = yaml.safe_load(config.read_text())['bspline_local_planner_node']['ros__parameters']
+    config = args.config or Path(get_package_share_directory('elastic_local_planner')) / (
+        'config/elastic_local_planner.yaml')
+    params = yaml.safe_load(config.read_text())['elastic_local_planner_node']['ros__parameters']
     speed_limit = args.follower_speed_limit
     if speed_limit is None:
         speed_limit = params['max_velocity']

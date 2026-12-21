@@ -8,7 +8,7 @@
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <nav_msgs/msg/path.hpp>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 // Event paths carry the revision in their header stamp and can arrive before
@@ -45,4 +45,4 @@ private:
   nav_msgs::msg::Path::ConstSharedPtr pending_;
 };
 
-}  // namespace bspline_local_planner
+}  // namespace elastic_local_planner

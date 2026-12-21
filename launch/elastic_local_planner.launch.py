@@ -14,13 +14,13 @@ from launch_ros.substitutions import FindPackageShare
 def launch_nodes(context):
     params = Path(LaunchConfiguration('params_file').perform(context))
     if not params.is_absolute():
-        params = Path(get_package_share_directory('bspline_local_planner')) / 'config' / params
+        params = Path(get_package_share_directory('elastic_local_planner')) / 'config' / params
     sim_time = {
         'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
     }
     nodes = [Node(
-        package='bspline_local_planner', executable='bspline_local_planner_node',
-        name='bspline_local_planner_node', output='screen',
+        package='elastic_local_planner', executable='elastic_local_planner_node',
+        name='elastic_local_planner_node', output='screen',
         parameters=[str(params), sim_time],
     )]
     if IfCondition(LaunchConfiguration('with_follower')).evaluate(context):
@@ -49,9 +49,9 @@ def launch_nodes(context):
 
 def generate_launch_description():
     default_params = PathJoinSubstitution([
-        FindPackageShare('bspline_local_planner'),
+        FindPackageShare('elastic_local_planner'),
         'config',
-        'bspline_local_planner.yaml',
+        'elastic_local_planner.yaml',
     ])
     return LaunchDescription([
         DeclareLaunchArgument('params_file', default_value=default_params),

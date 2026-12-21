@@ -5,9 +5,9 @@
 #include <memory>
 #include <vector>
 
-#include "bspline_local_planner/plan_env/local_grid_map.hpp"
+#include "elastic_local_planner/plan_env/local_grid_map.hpp"
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 enum class AStarResult { Success, InvalidEndpoints, NoPath };
@@ -29,4 +29,4 @@ private:
   std::vector<Eigen::Vector3d> path_;
 };
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

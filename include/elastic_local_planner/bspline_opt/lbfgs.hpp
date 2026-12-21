@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
-#ifndef BSPLINE_LOCAL_PLANNER_LBFGS_HPP
-#define BSPLINE_LOCAL_PLANNER_LBFGS_HPP
+#ifndef ELASTIC_LOCAL_PLANNER_LBFGS_HPP
+#define ELASTIC_LOCAL_PLANNER_LBFGS_HPP
 
 #include <cstdint>
 #include <cstdio>
@@ -9,7 +9,7 @@
 #include <cstring>
 #include <cmath>
 
-namespace bspline_local_planner::lbfgs
+namespace elastic_local_planner::lbfgs
 {
     // ----------------------- Data Type Part -----------------------
 
@@ -1448,6 +1448,6 @@ namespace bspline_local_planner::lbfgs
         }
     }
 
-} // namespace bspline_local_planner::lbfgs
+} // namespace elastic_local_planner::lbfgs
 
 #endif

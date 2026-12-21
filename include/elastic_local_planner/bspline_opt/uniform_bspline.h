@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
-#ifndef BSPLINE_LOCAL_PLANNER_UNIFORM_BSPLINE_H
-#define BSPLINE_LOCAL_PLANNER_UNIFORM_BSPLINE_H
+#ifndef ELASTIC_LOCAL_PLANNER_UNIFORM_BSPLINE_H
+#define ELASTIC_LOCAL_PLANNER_UNIFORM_BSPLINE_H
 
 #include <Eigen/Eigen>
 #include <algorithm>
 #include <iostream>
 
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
   // An implementation of non-uniform B-spline with different dimensions
   // It also represents uniform B-spline which is a special case of non-uniform
@@ -77,5 +77,5 @@ namespace bspline_local_planner
 
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   };
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner
 #endif

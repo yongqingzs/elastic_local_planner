@@ -4,7 +4,7 @@
 #include <cmath>
 #include <optional>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 enum class MotionBlock {NONE, NO_PATH, LOW_MOTION};
@@ -50,4 +50,4 @@ private:
   double x_{0.0}, y_{0.0};
 };
 
-}  // namespace bspline_local_planner
+}  // namespace elastic_local_planner

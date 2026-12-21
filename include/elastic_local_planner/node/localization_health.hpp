@@ -10,7 +10,7 @@
 #include <utility>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 
-namespace bspline_local_planner {
+namespace elastic_local_planner {
 // Wire contract: faster_slam/doc/localization_health.md. level/message never
 // determine permission to move. Optional keys are retained without interpreting.
 struct HealthReport {
@@ -75,4 +75,4 @@ private:
     }
     std::set<std::string> retired_;
 };
-}  // namespace bspline_local_planner
+}  // namespace elastic_local_planner

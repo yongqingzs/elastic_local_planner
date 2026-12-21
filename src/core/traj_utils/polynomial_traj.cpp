@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
 #include <iostream>
-#include <bspline_local_planner/traj_utils/polynomial_traj.h>
+#include <elastic_local_planner/traj_utils/polynomial_traj.h>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 PolynomialTraj PolynomialTraj::minSnapTraj(const Eigen::MatrixXd &Pos, const Eigen::Vector3d &start_vel,
@@ -228,5 +228,5 @@ PolynomialTraj PolynomialTraj::one_segment_traj_gen(const Eigen::Vector3d &start
   return poly_traj;
 }
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner
 

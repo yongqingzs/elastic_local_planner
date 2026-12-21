@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
-#include "bspline_local_planner/bspline_opt/bspline_optimizer.h"
-#include "bspline_local_planner/bspline_opt/lbfgs.hpp"
+#include "elastic_local_planner/bspline_opt/bspline_optimizer.h"
+#include "elastic_local_planner/bspline_opt/lbfgs.hpp"
 #include <array>
 #include <limits>
 #include <stdexcept>
@@ -10,7 +10,7 @@
 #include <cmath>
 // using namespace std;
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
   namespace
@@ -709,4 +709,4 @@ namespace bspline_local_planner
     memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
   }
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

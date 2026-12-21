@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
-#include "bspline_local_planner/plan_env/raycast.h"
+#include "elastic_local_planner/plan_env/raycast.h"
 
 #include <cmath>
 #include <limits>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 bool RayCaster::setInput(const Eigen::Vector3d &start, const Eigen::Vector3d &end)
@@ -60,4 +60,4 @@ bool RayCaster::step(Eigen::Vector3i &voxel)
   return true;
 }
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

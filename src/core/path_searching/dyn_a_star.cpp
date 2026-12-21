@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
-#include "bspline_local_planner/path_searching/dyn_a_star.h"
+#include "elastic_local_planner/path_searching/dyn_a_star.h"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 namespace
 {
@@ -156,4 +156,4 @@ AStarResult DynAStar::search(const Eigen::Vector3d &start, const Eigen::Vector3d
   return AStarResult::NoPath;
 }
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner

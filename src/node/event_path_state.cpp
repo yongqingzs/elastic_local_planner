@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "bspline_local_planner/node/event_path_state.hpp"
+#include "elastic_local_planner/node/event_path_state.hpp"
 
 #include <charconv>
 #include <string_view>
 #include <tuple>
 #include <utility>
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 namespace
 {
@@ -124,4 +124,4 @@ nav_msgs::msg::Path::ConstSharedPtr EventPathState::usable(Clock::time_point now
   return accepted_;
 }
 
-}  // namespace bspline_local_planner
+}  // namespace elastic_local_planner

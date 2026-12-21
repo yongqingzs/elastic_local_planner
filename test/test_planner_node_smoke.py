@@ -32,11 +32,11 @@ def obstacle_cluster(x, y):
 
 
 def generate_test_description():
-    params = FilePath(get_package_share_directory('bspline_local_planner'))
+    params = FilePath(get_package_share_directory('elastic_local_planner'))
     planner = Node(
-        package='bspline_local_planner',
-        executable='bspline_local_planner_node',
-        parameters=[str(params / 'config' / 'bspline_local_planner.yaml'), {
+        package='elastic_local_planner',
+        executable='elastic_local_planner_node',
+        parameters=[str(params / 'config' / 'elastic_local_planner.yaml'), {
             'localization_health_enabled': True,
             'localization_health_timeout': 0.45,
             'terrain_timeout': 1.5,
@@ -50,7 +50,7 @@ def generate_test_description():
             'motion_block_clear_enabled': True,
             'motion_block_abort_enabled': True,
         }],
-        arguments=['--ros-args', '--log-level', 'bspline_local_planner_node:=debug'],
+        arguments=['--ros-args', '--log-level', 'elastic_local_planner_node:=debug'],
         output='screen',
     )
     return LaunchDescription([planner, ReadyToTest()]), {'planner': planner}
@@ -217,7 +217,7 @@ class TestPlannerNode(unittest.TestCase):
         self.assertAlmostEqual(self.body_goals[-1].point.x, 3.0, places=4)
 
         subscriptions = dict(self.node.get_subscriber_names_and_types_by_node(
-            'bspline_local_planner_node', '/'))
+            'elastic_local_planner_node', '/'))
         self.assertEqual(set(subscriptions) - {'/parameter_events'}, {
             '/odometry_horizon', '/terrain_map', '/plan',
             '/multi_map_nav/event_plan', '/multi_map_nav/event_path_lease',

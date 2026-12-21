@@ -12,9 +12,9 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_msgs/msg/header.hpp>
 
-#include "bspline_local_planner/bspline_opt/uniform_bspline.h"
+#include "elastic_local_planner/bspline_opt/uniform_bspline.h"
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
 std::optional<Eigen::Isometry3d> worldFromBody(const geometry_msgs::msg::Pose &pose);
@@ -76,4 +76,4 @@ nav_msgs::msg::Path sampleBodyPath(const UniformBspline &spline,
                                   const Eigen::Isometry3d &body_from_spline,
                                   const std_msgs::msg::Header &header, double spacing);
 
-}  // namespace bspline_local_planner
+}  // namespace elastic_local_planner

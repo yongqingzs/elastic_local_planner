@@ -23,17 +23,17 @@
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/u_int8.hpp>
 
-#include "bspline_local_planner/node/dynamic_safety_gate.hpp"
-#include "bspline_local_planner/node/event_path_state.hpp"
-#include "bspline_local_planner/node/localization_health.hpp"
-#include "bspline_local_planner/node/mode_command.hpp"
-#include "bspline_local_planner/node/motion_block_monitor.hpp"
-#include "bspline_local_planner/node/navigation_goal_state_json.hpp"
-#include "bspline_local_planner/node/path_adapter.hpp"
-#include "bspline_local_planner/node/xy_cell.hpp"
-#include "bspline_local_planner/plan_manage/planner_manager.hpp"
+#include "elastic_local_planner/node/dynamic_safety_gate.hpp"
+#include "elastic_local_planner/node/event_path_state.hpp"
+#include "elastic_local_planner/node/localization_health.hpp"
+#include "elastic_local_planner/node/mode_command.hpp"
+#include "elastic_local_planner/node/motion_block_monitor.hpp"
+#include "elastic_local_planner/node/navigation_goal_state_json.hpp"
+#include "elastic_local_planner/node/path_adapter.hpp"
+#include "elastic_local_planner/node/xy_cell.hpp"
+#include "elastic_local_planner/plan_manage/planner_manager.hpp"
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 namespace
 {
@@ -137,7 +137,7 @@ Point makePoint(const std_msgs::msg::Header &header, const Vec3 &position)
 class PlannerNode : public rclcpp::Node
 {
 public:
-  PlannerNode() : Node("bspline_local_planner_node")
+  PlannerNode() : Node("elastic_local_planner_node")
   {
     world_frame_ = declare_parameter<std::string>("world_frame_id", "odom");
     body_frame_ = declare_parameter<std::string>("body_frame_id", "body");
@@ -1397,18 +1397,18 @@ private:
   rclcpp::TimerBase::SharedPtr timer_;
 };
 }  // namespace
-}  // namespace bspline_local_planner
+}  // namespace elastic_local_planner
 
 int main(int argc, char **argv)
 {
   rclcpp::init(argc, argv);
   try
   {
-    rclcpp::spin(std::make_shared<bspline_local_planner::PlannerNode>());
+    rclcpp::spin(std::make_shared<elastic_local_planner::PlannerNode>());
   }
   catch (const std::exception &error)
   {
-    RCLCPP_FATAL(rclcpp::get_logger("bspline_local_planner_node"), "%s", error.what());
+    RCLCPP_FATAL(rclcpp::get_logger("elastic_local_planner_node"), "%s", error.what());
     rclcpp::shutdown();
     return EXIT_FAILURE;
   }

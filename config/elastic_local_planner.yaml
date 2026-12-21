@@ -1,4 +1,4 @@
-bspline_local_planner_node:
+elastic_local_planner_node:
   ros__parameters:
     # Odometry supplies the world frame when its header has a frame ID.
     world_frame_id: odom

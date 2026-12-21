@@ -6,7 +6,7 @@
 #include <std_msgs/msg/string.hpp>
 #include <set>
 
-namespace bspline_local_planner::mode_command {
+namespace elastic_local_planner::mode_command {
 inline bool parse(const std::vector<rcl_interfaces::msg::Parameter>& parameters,
                   const std::string& key, const std::set<std::string>& allowed,
                   std::string& value, std::string& id, std::string& error) {

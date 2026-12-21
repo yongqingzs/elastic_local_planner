@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for standalone use from the upstream ROS 1 planner.
-#ifndef BSPLINE_LOCAL_PLANNER_BSPLINE_OPTIMIZER_H
-#define BSPLINE_LOCAL_PLANNER_BSPLINE_OPTIMIZER_H
+#ifndef ELASTIC_LOCAL_PLANNER_BSPLINE_OPTIMIZER_H
+#define ELASTIC_LOCAL_PLANNER_BSPLINE_OPTIMIZER_H
 
 #include <Eigen/Eigen>
-#include <bspline_local_planner/path_searching/dyn_a_star.h>
-#include <bspline_local_planner/bspline_opt/uniform_bspline.h>
+#include <elastic_local_planner/path_searching/dyn_a_star.h>
+#include <elastic_local_planner/bspline_opt/uniform_bspline.h>
 #include <memory>
 #include <vector>
 
 
-namespace bspline_local_planner
+namespace elastic_local_planner
 {
 
   class ControlPoints
@@ -121,5 +121,5 @@ namespace bspline_local_planner
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   };
 
-} // namespace bspline_local_planner
+} // namespace elastic_local_planner
 #endif
