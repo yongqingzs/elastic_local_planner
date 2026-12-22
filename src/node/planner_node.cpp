@@ -332,7 +332,7 @@ private:
       if (guard_.shouldStop(tick))
       {
         resetBlockage();
-        publishStop();
+        publishStop("guard_stop");
       }
     });
     gait_sub_ = create_subscription<Gait>("/robot_gait_state", 1, [this](const Gait &message) {
@@ -518,8 +518,23 @@ private:
     }
   }
 
-  void publishStop()
+  bool navigationActive(Clock::time_point tick) const
   {
+    return !quiesced_ && (state_ == NavigationState::RUNNING ||
+        (state_ == NavigationState::IDLE &&
+         ((global_path_ && !global_path_->poses.empty()) ||
+          (eventOwned() && event_path_.usable(tick, lease_timeout_)))));
+  }
+
+  void warnEmptyPath(const char *reason)
+  {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Empty /local_path: %s", reason);
+  }
+
+  void publishStop(const char *reason = nullptr)
+  {
+    if (reason && navigationActive(Clock::now()))
+      warnEmptyPath(reason);
     committed_path_.reset();
     Path stopped;
     stopped.header.stamp = now();
@@ -561,7 +576,7 @@ private:
     publishStop();
   }
 
-  void resetEnvironment(std::int64_t stamp)
+  void resetEnvironment(std::int64_t stamp, const char *reason = "localization_reset")
   {
     terrain_reset_stamp_ = stamp;
     pending_cloud_.reset();
@@ -571,7 +586,7 @@ private:
     planner_->resetTrajectories();
     event_deviation_since_.reset();
     resetBlockage();
-    publishStop();
+    publishStop(reason);
   }
 
   bool localizationAllowed(std::int64_t stamp, Clock::time_point tick) const
@@ -601,7 +616,7 @@ private:
 
     const bool allowed = localizationAllowed(stamp, tick);
     if (health_.restarted || !allowed || !was_allowed)
-      resetEnvironment(stamp);
+      resetEnvironment(stamp, allowed ? "localization_reset" : "localization_unhealthy");
     localization_blocked_ = !allowed;
   }
 
@@ -1300,7 +1315,7 @@ private:
     return false;
   }
 
-  Path planCycle(const std_msgs::msg::Header &header, Clock::time_point tick)
+  Path planCycle(const std_msgs::msg::Header &header, Clock::time_point tick, const char *&stop_reason)
   {
     Path output;
     output.header = header;
@@ -1308,14 +1323,16 @@ private:
     if (!localizationAllowed(stamp, tick))
     {
       if (!localization_blocked_)
-        resetEnvironment(stamp);
+        resetEnvironment(stamp, "localization_unhealthy");
       localization_blocked_ = true;
+      stop_reason = "localization_unhealthy";
       return output;
     }
     localization_blocked_ = false;
     if (guard_.shouldStop(seconds(tick)) || quiesced_)
     {
       resetBlockage();
+      stop_reason = "guard_stop";
       return output;
     }
     if (state_ == NavigationState::FAILED || (configured_ && state_ == NavigationState::SUCCEEDED))
@@ -1324,18 +1341,25 @@ private:
       return output;
     }
     if (odometry_.empty())
+    {
+      stop_reason = "stale_odom";
       return output;
+    }
     const auto &odom = odometry_.back();
     if (!fresh(odom.stamp, stamp, odom_timeout_) || !fresh(odom.received, tick, odom_timeout_))
     {
       resetBlockage();
+      stop_reason = "stale_odom";
       return output;
     }
 
     updateTerrain(odom, stamp, tick);
     const auto leased_path = eventOwned() ? event_path_.usable(tick, lease_timeout_) : nullptr;
     if (!eventReady(tick, leased_path))
+    {
+      stop_reason = "event_path_unavailable";
       return output;
+    }
     if (odom.world_frame != adapted_frame_)
     {
       global_reference_ = {};
@@ -1363,6 +1387,7 @@ private:
     {
       resetBlockage();
       setState(NavigationState::IDLE);
+      stop_reason = "no_reference";
       return output;
     }
     auto terminal = active_path->poses.back();
@@ -1399,6 +1424,7 @@ private:
     {
       resetBlockage();
       publishFollowerGoal(target->final_approach);
+      stop_reason = "stale_terrain";
       return output;
     }
     if (!event_session_.empty() && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID &&
@@ -1412,6 +1438,7 @@ private:
         publishReplan("deviation");
         waitForEventReplan(tick, "deviation");
         event_deviation_since_.reset();
+        stop_reason = "event_replan_pending";
         return output;
       }
     }
@@ -1447,6 +1474,7 @@ private:
     {
       publishFollowerGoal(target->final_approach);
       observeMotion(tick, odom, false);
+      stop_reason = "invalid_goal_distance";
       return output;
     }
     // When recovering far from a route, keep the connector inside observed terrain.
@@ -1479,6 +1507,7 @@ private:
     Vec3 published_goal = goal;
     bool reused = false;
     bool short_approach = false;
+    std::size_t candidates = 0, unreasonable_candidates = 0, collision_candidates = 0;
 
     if (aligning_yaw)
     {
@@ -1489,12 +1518,17 @@ private:
         pose.header = header;
         pose.pose.orientation.w = 1.0;
       }
+      else
+        stop_reason = "align_yaw_blocked";
     }
     else if (obstacle_policy_ == Configure::Request::OBSTACLE_STOP)
     {
       output = followReference(header, reference, planning_from_world);
+      if (output.poses.empty())
+        stop_reason = "reference_path_unusable";
     }
-    else if (map_->getInflateOccupancy(Vec3::Zero()) == 0 && current_motion_free)
+    else if (const bool start_occupied = map_->getInflateOccupancy(Vec3::Zero()) != 0;
+             !start_occupied && current_motion_free)
     {
       const bool sharply_off_heading = goal.x() < 0.0 || std::abs(std::atan2(goal.y(), goal.x())) > 1.2;
       // Avoid asking the follower to start reversing into a nearby rear wall.
@@ -1532,9 +1566,17 @@ private:
       const auto tryGoal = [&](const Vec3 &candidate_goal, bool pull_out = false) {
         const auto check = [&](const UniformBspline &spline) {
           auto candidate = sampleBodyPath(spline, Eigen::Isometry3d::Identity(), header, path_spacing_);
-          if ((!pull_out && !isReasonableGoalPath(candidate, candidate_goal)) ||
-              !isSampledPathFree(candidate))
+          ++candidates;
+          if (!pull_out && !isReasonableGoalPath(candidate, candidate_goal))
+          {
+            ++unreasonable_candidates;
             return false;
+          }
+          if (!isSampledPathFree(candidate))
+          {
+            ++collision_candidates;
+            return false;
+          }
           output = std::move(candidate);
           return true;
         };
@@ -1585,6 +1627,8 @@ private:
         }
       }
     }
+    else
+      stop_reason = start_occupied ? "start_occupied" : "current_motion_blocked";
 
     auto world_header = header;
     world_header.frame_id = odom.world_frame;
@@ -1600,12 +1644,23 @@ private:
 
     const auto finished = Clock::now();
     const auto finished_stamp = now().nanoseconds();
-    if (!terrainFresh(odom) || !fresh(odom.stamp, finished_stamp, odom_timeout_) ||
-        !fresh(odom.received, finished, odom_timeout_) ||
-        !localizationAllowed(finished_stamp, finished) || guard_.shouldStop(seconds(finished)) ||
-        (leased_path && !event_path_.usable(finished, lease_timeout_)))
+    const char *safety_stop_reason = nullptr;
+    if (!terrainFresh(odom))
+      safety_stop_reason = "stale_terrain";
+    else if (!fresh(odom.stamp, finished_stamp, odom_timeout_) ||
+             !fresh(odom.received, finished, odom_timeout_))
+      safety_stop_reason = "stale_odom";
+    else if (!localizationAllowed(finished_stamp, finished))
+      safety_stop_reason = "localization_unhealthy";
+    else if (guard_.shouldStop(seconds(finished)))
+      safety_stop_reason = "guard_stop";
+    else if (leased_path && !event_path_.usable(finished, lease_timeout_))
+      safety_stop_reason = "event_path_unavailable";
+    if (safety_stop_reason)
     {
       resetBlockage();
+      if (!output.poses.empty())
+        stop_reason = safety_stop_reason;
       output.poses.clear();
     }
     else if (aligning_yaw || obstacle_policy_ == Configure::Request::OBSTACLE_STOP)
@@ -1616,7 +1671,19 @@ private:
     {
       observeMotion(tick, odom, !output.poses.empty(), &obstacles, &corridor, &world_from_planning);
       if (state_ == NavigationState::FAILED || event_wait_revision_)
+      {
+        if (!output.poses.empty())
+          stop_reason = state_ == NavigationState::FAILED ? "navigation_failed" : "event_replan_pending";
         output.poses.clear();
+      }
+    }
+    if (output.poses.empty() && !stop_reason)
+    {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                           "Empty /local_path: replan_failed candidates=%zu unreasonable=%zu "
+                           "collision=%zu goal_distance=%.2f m obstacles=%zu elapsed=%.1f ms",
+                           candidates, unreasonable_candidates, collision_candidates, distance,
+                           obstacles.size(), std::chrono::duration<double, std::milli>(finished - tick).count());
     }
     if (output.poses.size() >= 2 && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID &&
         !reused && !short_approach)
@@ -1644,9 +1711,13 @@ private:
     std_msgs::msg::Header header;
     header.stamp = now();
     header.frame_id = body_frame_;
+    const bool was_active = navigationActive(tick);
     try
     {
-      const auto output = planCycle(header, tick);
+      const char *stop_reason = nullptr;
+      const auto output = planCycle(header, tick, stop_reason);
+      if (output.poses.empty() && stop_reason && (was_active || navigationActive(tick)))
+        warnEmptyPath(stop_reason);
       if (output.poses.size() >= 2)
       {
         Header event;
@@ -1660,7 +1731,11 @@ private:
     }
     catch (const std::exception &error)
     {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "Planning failed: %s", error.what());
+      if (was_active || navigationActive(tick))
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "Empty /local_path: replan_exception (%s)", error.what());
+      }
       if (state_ == NavigationState::RUNNING && !odometry_.empty())
         observeMotion(tick, odometry_.back(), false);
       publishStop();
