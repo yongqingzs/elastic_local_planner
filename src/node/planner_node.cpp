@@ -1226,6 +1226,77 @@ private:
     return best;
   }
 
+  Path planTopologicalFallback(const Header &header, const Vec3 &goal, Clock::time_point deadline)
+  {
+    Path candidate;
+    candidate.header = header;
+    const auto path = planner_->searchGridPath(
+        Vec3::Zero(), goal, deadline, std::numeric_limits<double>::infinity());
+    if (path.size() < 2)
+      return candidate;
+
+    std::vector<double> lengths(path.size(), 0.0);
+    for (std::size_t i = 1; i < path.size(); ++i)
+      lengths[i] = lengths[i - 1] + (path[i] - path[i - 1]).norm();
+
+    const auto appendSegment = [&](const Vec3 &start, const Vec3 &end) {
+      const Vec3 delta = end - start;
+      const double length = delta.norm();
+      if (length <= 1e-8)
+        return;
+      const auto steps = static_cast<std::size_t>(std::ceil(length / path_spacing_));
+      const double yaw = std::atan2(delta.y(), delta.x());
+      for (std::size_t i = candidate.poses.empty() ? 0 : 1; i <= steps; ++i)
+      {
+        const Vec3 point = start + (static_cast<double>(i) / steps) * delta;
+        auto &pose = candidate.poses.emplace_back();
+        pose.header = header;
+        pose.pose.position = makePoint(header, point).point;
+        pose.pose.orientation.z = std::sin(yaw / 2.0);
+        pose.pose.orientation.w = std::cos(yaw / 2.0);
+      }
+    };
+
+    double previous_length = std::numeric_limits<double>::infinity();
+    for (const double target_length : {1.5, 1.2, 0.9, 0.6})
+    {
+      if (Clock::now() >= deadline)
+        break;
+      const double length = std::min(target_length, lengths.back());
+      if (length <= 1e-8 || length == previous_length || length / path_spacing_ > 100000)
+        continue;
+      previous_length = length;
+      const auto edge = static_cast<std::size_t>(
+          std::lower_bound(lengths.begin(), lengths.end(), length) - lengths.begin());
+      const double fraction = (length - lengths[edge - 1]) / (lengths[edge] - lengths[edge - 1]);
+      const Vec3 end = path[edge - 1] + fraction * (path[edge] - path[edge - 1]);
+
+      appendSegment(path.front(), end);
+      bool free = isSampledPathFree(candidate);
+      double prefix_length = (end - path.front()).norm();
+      if (!free && Clock::now() < deadline)
+      {
+        // Keep each grid corner when sampling the polyline.
+        candidate.poses.clear();
+        for (std::size_t i = 1; i < edge; ++i)
+          appendSegment(path[i - 1], path[i]);
+        appendSegment(path[edge - 1], end);
+        free = isSampledPathFree(candidate);
+        prefix_length = length;
+      }
+      if (free && Clock::now() < deadline)
+      {
+        const double angle = std::atan2(end.y(), end.x()) * 180.0 / std::acos(-1.0);
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "Topological fallback path prefix=%.2f m total=%.2f m angle=%.1f deg",
+                             prefix_length, lengths.back(), angle);
+        return candidate;
+      }
+      candidate.poses.clear();
+    }
+    return candidate;
+  }
+
   Path remainingPath(const Header &header, const Eigen::Isometry3d &planning_from_world,
                      const Path::ConstSharedPtr &reference, bool leased, bool terminal) const
   {
@@ -1850,6 +1921,8 @@ private:
       if (output.poses.empty() && allow_progress_fallback && Clock::now() < deadline)
       {
         output = planProgressFallback(header, goal, preferred_sign, deadline);
+        if (output.poses.empty() && Clock::now() < deadline)
+          output = planTopologicalFallback(header, goal, deadline);
         short_approach = !output.poses.empty();
         if (short_approach)
           published_goal = positionOf(output.poses.back().pose.position);

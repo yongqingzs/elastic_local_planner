@@ -154,6 +154,15 @@ bool PlannerManager::reboundReplanFromGlobal()
                 &global_);
 }
 
+std::vector<Vec3> PlannerManager::searchGridPath(const Vec3 &start, const Vec3 &goal,
+                                                 DynAStar::Deadline deadline, double max_path_length)
+{
+  if (search_.search(start, goal, false, deadline, max_path_length) != AStarResult::Success ||
+      std::chrono::steady_clock::now() >= deadline)
+    return {};
+  return search_.getPath();
+}
+
 bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_velocity,
                             const Vec3 &start_acceleration, const Vec3 &goal_position,
                             const Vec3 &goal_velocity, const Vec3 &goal_acceleration,

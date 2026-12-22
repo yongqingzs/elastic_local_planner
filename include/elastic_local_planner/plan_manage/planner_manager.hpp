@@ -38,6 +38,10 @@ public:
   // Seed a replan from the polynomial most recently stored by planGlobalTraj.
   bool reboundReplanFromGlobal();
 
+  std::vector<Eigen::Vector3d> searchGridPath(const Eigen::Vector3d &start,
+                                            const Eigen::Vector3d &goal,
+                                            DynAStar::Deadline deadline, double max_path_length);
+
   // Creates the stationary hold trajectory at the supplied stop position.
   bool planEmergencyStop(const Eigen::Vector3d &stop_position);
 

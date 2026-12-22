@@ -132,6 +132,32 @@ TEST_F(CorePlanning, PathLengthLimitPrunesDetours)
   EXPECT_GT(candidates, 0);
 }
 
+TEST_F(CorePlanning, GridSearchFindsDetourAroundWallWithoutLengthLimit)
+{
+  std::vector<Vec3> wall;
+  for (int i = -12; i <= 12; ++i)
+    wall.emplace_back(obstacle.x(), obstacle.y() + i * map->getResolution(), obstacle.z());
+  map->insertPointCloud(wall);
+
+  PlannerManager planner(map);
+  const auto deadline = DynAStar::Deadline::max();
+  const double limit = (goal - start).norm() + 0.5;
+  ASSERT_FALSE(map->isSegmentFree(start, goal));
+  EXPECT_TRUE(planner.searchGridPath(start, goal, deadline, limit).empty());
+  const auto path = planner.searchGridPath(
+      start, goal, deadline, std::numeric_limits<double>::infinity());
+  ASSERT_NO_FATAL_FAILURE(expectFreePath(path));
+  double length = 0.0;
+  for (std::size_t i = 1; i < path.size(); ++i)
+  {
+    EXPECT_TRUE(map->isSegmentFree(path[i - 1], path[i]));
+    length += (path[i] - path[i - 1]).norm();
+  }
+  EXPECT_GT(length, limit);
+  EXPECT_TRUE(planner.searchGridPath(start, goal, DynAStar::Deadline::min(),
+                                     std::numeric_limits<double>::infinity()).empty());
+}
+
 TEST_F(CorePlanning, RejectedSplineFallsBackAndDoesNotReplaceAcceptedTrajectory)
 {
   PlannerManager planner(map);
