@@ -482,9 +482,31 @@ class TestPlannerNode(unittest.TestCase):
               for name, value in [('wait_timeout', 4.0), ('deviation_distance', 1.0),
                                   ('deviation_confirm_time', 0.2)]],
         ]
-        response = self.call(SetParameters, '/local_planner/enable_event_replanning',
-                             SetParameters.Request(parameters=fields))
-        self.assertTrue(response.results[0].successful, response.results[0].reason)
+        blockage_confirm = Parameter(name='blockage_confirm_sec', value=ParameterValue(
+            type=ParameterType.PARAMETER_DOUBLE, double_value=2.0))
+        periodic = Parameter(name='periodic', value=ParameterValue(
+            type=ParameterType.PARAMETER_BOOL, bool_value=True))
+        nonperiodic = Parameter(name='periodic', value=ParameterValue(
+            type=ParameterType.PARAMETER_BOOL, bool_value=False))
+        max_wait = Parameter(name='blockage_max_wait_sec', value=ParameterValue(
+            type=ParameterType.PARAMETER_DOUBLE, double_value=15.0))
+        short_wait = Parameter(name='blockage_max_wait_sec', value=ParameterValue(
+            type=ParameterType.PARAMETER_DOUBLE, double_value=1.5))
+        for extra_fields, rejection_reason in (
+            ([], None),
+            ([blockage_confirm, periodic], None),
+            ([blockage_confirm, periodic, short_wait], 'invalid blockage confirmation budget'),
+            ([periodic, max_wait], 'invalid event configuration fields'),
+            ([blockage_confirm], 'invalid event configuration fields'),
+            ([blockage_confirm, nonperiodic, max_wait], None),
+        ):
+            with self.subTest(extra_fields=[field.name for field in extra_fields]):
+                response = self.call(SetParameters, '/local_planner/enable_event_replanning',
+                                     SetParameters.Request(parameters=fields + extra_fields))
+                result = response.results[0]
+                self.assertEqual(result.successful, rejection_reason is None, result.reason)
+                if rejection_reason is not None:
+                    self.assertEqual(result.reason, rejection_reason)
         self.wait_for_path([], route, stopped, min_delay=0.2)
 
         def event(revision_route):

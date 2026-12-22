@@ -414,9 +414,9 @@ private:
     for (const auto &message : request.parameters)
       if (!parameters.emplace(message.name, rclcpp::Parameter::from_parameter_msg(message)).second)
         throw std::invalid_argument("duplicate event configuration field");
-    if (parameters.count("blockage_confirm_sec"))
-      throw std::invalid_argument("terrain observation replanning is unavailable");
-    if (parameters.size() != 6)
+    const bool blockage = parameters.count("blockage_confirm_sec");
+    const bool bounded = parameters.count("blockage_max_wait_sec");
+    if (parameters.size() != (blockage ? (bounded ? 9u : 8u) : 6u) || (bounded && !blockage))
       throw std::invalid_argument("invalid event configuration fields");
     const auto task = parameters.at("task_id").as_int();
     const auto segment = parameters.at("segment_id").as_int();
@@ -432,11 +432,28 @@ private:
       if (!std::isfinite(value) || value <= 0.0)
         throw std::invalid_argument("invalid event configuration threshold");
 
+    double blockage_confirm = 0.0;
+    double blockage_max_wait = 0.0;
+    bool periodic = false;
+    if (blockage)
+    {
+      blockage_confirm = parameters.at("blockage_confirm_sec").as_double();
+      blockage_max_wait = bounded ? parameters.at("blockage_max_wait_sec").as_double() :
+          std::max(60.0, blockage_confirm + 10.0);
+      periodic = parameters.at("periodic").as_bool();
+      if (!std::isfinite(blockage_confirm) || blockage_confirm <= 0.0 ||
+          !std::isfinite(blockage_max_wait) || blockage_max_wait <= blockage_confirm)
+        throw std::invalid_argument("invalid blockage confirmation budget");
+    }
+
     event_path_ = {};
     event_session_ = session;
     event_timeout_ = timeout;
     event_deviation_distance_ = deviation;
     event_deviation_confirm_ = confirm;
+    event_blockage_confirm_ = blockage_confirm;
+    event_blockage_max_wait_ = blockage_max_wait;
+    event_periodic_ = periodic;
     event_wait_since_ = Clock::now();
     event_wait_revision_.reset();
     event_wait_block_ = MotionBlock::NONE;
@@ -497,6 +514,9 @@ private:
     global_path_.reset();
     event_path_ = {};
     event_session_.clear();
+    event_blockage_confirm_ = 0.0;
+    event_blockage_max_wait_ = 0.0;
+    event_periodic_ = false;
     event_wait_since_.reset();
     event_wait_revision_.reset();
     event_wait_block_ = MotionBlock::NONE;
@@ -1394,6 +1414,8 @@ private:
   rclcpp::Publisher<Status>::SharedPtr motion_block_pub_, replan_pub_;
   std::string event_session_, event_wait_reason_;
   double event_timeout_{0.0}, event_deviation_distance_{0.0}, event_deviation_confirm_{0.0};
+  double event_blockage_confirm_{0.0}, event_blockage_max_wait_{0.0};
+  bool event_periodic_{false};
   std::optional<Clock::time_point> event_wait_since_, event_deviation_since_;
   std::optional<std::int64_t> event_wait_revision_;
   Clock::time_point next_event_request_{}, next_motion_report_{};
