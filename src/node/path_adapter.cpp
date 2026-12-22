@@ -421,14 +421,20 @@ nav_msgs::msg::Path sampleBodyPath(const UniformBspline &spline,
   return path;
 }
 
+double reasonableGoalPathLength(const Vec3 &goal)
+{
+  const double distance = goal.head<2>().norm();
+  // Keep a fixed detour allowance for short goals and scale it over longer lookaheads.
+  return std::max(1.65 * distance, distance + 0.8);
+}
+
 bool isReasonableGoalPath(const nav_msgs::msg::Path &path, const Vec3 &goal)
 {
   const double distance = goal.head<2>().norm();
   if (path.poses.size() < 2 || !std::isfinite(distance))
     return false;
 
-  // Keep a fixed detour allowance for short goals and scale it over longer lookaheads.
-  const double max_length = std::max(1.65 * distance, distance + 0.8);
+  const double max_length = reasonableGoalPathLength(goal);
   const bool goal_ahead = goal.x() > 0.3 && std::abs(std::atan2(goal.y(), goal.x())) < 1.2;
   // Leave room for a short setback when steering around a nearby obstacle.
   const double max_setback = std::max(0.35, 0.25 * distance);

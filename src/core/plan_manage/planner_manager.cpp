@@ -128,9 +128,10 @@ bool PlannerManager::reboundReplan(const Vec3 &start, const Vec3 &goal)
 }
 
 bool PlannerManager::reboundReplan(const Vec3 &start, const Vec3 &goal, const TrajectoryCheck &check,
-                                   DynAStar::Deadline deadline)
+                                   DynAStar::Deadline deadline, double max_path_length)
 {
-  return replan(start, Vec3::Zero(), Vec3::Zero(), goal, Vec3::Zero(), Vec3::Zero(), nullptr, check, deadline);
+  return replan(start, Vec3::Zero(), Vec3::Zero(), goal, Vec3::Zero(), Vec3::Zero(),
+                nullptr, check, deadline, max_path_length);
 }
 
 bool PlannerManager::reboundReplan(const Vec3 &start_position, const Vec3 &start_velocity,
@@ -156,7 +157,7 @@ bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_veloci
                             const Vec3 &start_acceleration, const Vec3 &goal_position,
                             const Vec3 &goal_velocity, const Vec3 &goal_acceleration,
                             const GlobalTrajData *seed, const TrajectoryCheck &check,
-                            DynAStar::Deadline deadline)
+                            DynAStar::Deadline deadline, double max_path_length)
 {
   const Boundary start{start_position, start_velocity, start_acceleration};
   const Boundary goal{goal_position, goal_velocity, goal_acceleration};
@@ -167,6 +168,21 @@ bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_veloci
       goal.velocity.norm() > parameters_.max_velocity ||
       start.acceleration.norm() > parameters_.max_acceleration ||
       goal.acceleration.norm() > parameters_.max_acceleration)
+    return false;
+
+  double path_length = 0.0;
+  const auto findPath = [&]() {
+    if (search_.search(start.position, goal.position, false, deadline, max_path_length) !=
+        AStarResult::Success)
+      return false;
+    const auto &path = search_.getPath();
+    for (std::size_t i = 1; i < path.size(); ++i)
+      path_length += (path[i] - path[i - 1]).norm();
+    return path_length <= max_path_length;
+  };
+  // Check the detour budget before optimizing the polynomial seed.
+  const bool bounded = max_path_length < std::numeric_limits<double>::infinity();
+  if (bounded && !findPath())
     return false;
 
   auto accept = [&](Eigen::MatrixXd points, double interval) {
@@ -240,14 +256,10 @@ bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_veloci
   if (fitAndOptimize(samples, interval))
     return true;
 
-  if (search_.search(start.position, goal.position, false, deadline) != AStarResult::Success ||
-      distance <= 1e-9)
+  if (distance <= 1e-9 || (!bounded && !findPath()))
     return false;
 
   const auto &path = search_.getPath();
-  double path_length = 0.0;
-  for (std::size_t i = 1; i < path.size(); ++i)
-    path_length += (path[i] - path[i - 1]).norm();
   const auto detour_segments = segmentCount(path_length);
   if (fitAndOptimize(resamplePolyline(path, detour_segments),
                      timeForDistance(path_length, parameters_) / detour_segments))

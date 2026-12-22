@@ -103,6 +103,35 @@ TEST_F(CorePlanning, SingleObstacleInflatesAndBothPlannersDetour)
   EXPECT_GT(map->getSignedDistance(goal), 0);
 }
 
+TEST_F(CorePlanning, PathLengthLimitPrunesDetours)
+{
+  const auto deadline = DynAStar::Deadline::max();
+  const double direct_length = (goal - start).norm();
+  const double tight_limit = direct_length + 0.01;
+  const double detour_limit = direct_length + 1.0;
+  DynAStar search(map);
+  EXPECT_EQ(search.search(start, goal, false, deadline, direct_length - 0.01), AStarResult::NoPath);
+  ASSERT_EQ(search.search(start, goal, false, deadline, direct_length), AStarResult::Success);
+
+  map->insertPointCloud({obstacle});
+  ASSERT_FALSE(map->isSegmentFree(start, goal));
+  EXPECT_EQ(search.search(start, goal, false, deadline, tight_limit), AStarResult::NoPath);
+  EXPECT_TRUE(search.getPath().empty());
+  ASSERT_EQ(search.search(start, goal, false, deadline, detour_limit), AStarResult::Success);
+  expectFreePath(search.getPath());
+
+  PlannerManager planner(map);
+  int candidates = 0;
+  const auto check = [&](const UniformBspline &) {
+    ++candidates;
+    return true;
+  };
+  EXPECT_FALSE(planner.reboundReplan(start, goal, check, deadline, tight_limit));
+  EXPECT_EQ(candidates, 0);
+  EXPECT_TRUE(planner.reboundReplan(start, goal, check, deadline, detour_limit));
+  EXPECT_GT(candidates, 0);
+}
+
 TEST_F(CorePlanning, RejectedSplineFallsBackAndDoesNotReplaceAcceptedTrajectory)
 {
   PlannerManager planner(map);

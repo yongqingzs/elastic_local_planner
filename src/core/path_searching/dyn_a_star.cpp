@@ -50,7 +50,8 @@ DynAStar::DynAStar(std::shared_ptr<const LocalGridMap> map, bool search_3d)
 }
 
 AStarResult DynAStar::search(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
-                            bool adjust_occupied_endpoints, Deadline deadline)
+                            bool adjust_occupied_endpoints, Deadline deadline,
+                            double max_path_length)
 {
   path_.clear();
   if (std::chrono::steady_clock::now() >= deadline)
@@ -79,6 +80,9 @@ AStarResult DynAStar::search(const Eigen::Vector3d &start, const Eigen::Vector3d
   }
   if (map_->getInflateOccupancy(first) != 0 || map_->getInflateOccupancy(last) != 0)
     return AStarResult::InvalidEndpoints;
+  const double direct_length = (last - first).norm();
+  if (direct_length > max_path_length)
+    return AStarResult::NoPath;
   if (map_->isSegmentFree(first, last))
   {
     path_ = {first, last};
@@ -107,7 +111,7 @@ AStarResult DynAStar::search(const Eigen::Vector3d &start, const Eigen::Vector3d
   std::map<Index, SearchNode> nodes;
   std::priority_queue<QueueEntry> open;
   nodes[start_key].cost = 0;
-  open.push({start_key, 0, (last - first).norm()});
+  open.push({start_key, 0, direct_length});
 
   while (!open.empty())
   {
@@ -115,6 +119,8 @@ AStarResult DynAStar::search(const Eigen::Vector3d &start, const Eigen::Vector3d
       return AStarResult::NoPath;
     const QueueEntry current = open.top();
     open.pop();
+    if (current.estimated_total > max_path_length)
+      return AStarResult::NoPath;
     if (current.cost != nodes.at(current.index).cost)
       continue;
     if (current.index == goal_key)
@@ -147,13 +153,16 @@ AStarResult DynAStar::search(const Eigen::Vector3d &start, const Eigen::Vector3d
 
           const Eigen::Vector3d to = position(key);
           const double cost = current.cost + (to - from).norm();
+          const double estimate = cost + (last - to).norm();
+          if (estimate > max_path_length)
+            continue;
           const auto known = nodes.find(key);
           if ((known != nodes.end() && cost >= known->second.cost) ||
               !map_->isSegmentFree(from, to))
             continue;
 
           nodes[key] = {current.index, cost};
-          open.push({key, cost, cost + (last - to).norm()});
+          open.push({key, cost, estimate});
         }
   }
 

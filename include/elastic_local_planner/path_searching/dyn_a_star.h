@@ -3,6 +3,7 @@
 #pragma once
 
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -23,7 +24,8 @@ public:
 
   // Rebound can ask to extend a segment out of occupied endpoint cells.
   AStarResult search(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
-                     bool adjust_occupied_endpoints = false, Deadline deadline = Deadline::max());
+                     bool adjust_occupied_endpoints = false, Deadline deadline = Deadline::max(),
+                     double max_path_length = std::numeric_limits<double>::infinity());
   const std::vector<Eigen::Vector3d> &getPath() const { return path_; }
 
 private:

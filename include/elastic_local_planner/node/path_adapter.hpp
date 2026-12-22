@@ -77,7 +77,8 @@ nav_msgs::msg::Path sampleBodyPath(const UniformBspline &spline,
                                   const Eigen::Isometry3d &body_from_spline,
                                   const std_msgs::msg::Header &header, double spacing);
 
-// Both inputs are in the level body frame, with the robot at the origin.
+// Inputs are in the level body frame, with the robot at the origin.
+double reasonableGoalPathLength(const Eigen::Vector3d &goal);
 bool isReasonableGoalPath(const nav_msgs::msg::Path &path, const Eigen::Vector3d &goal);
 
 }  // namespace elastic_local_planner

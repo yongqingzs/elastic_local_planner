@@ -1706,7 +1706,8 @@ private:
           output = std::move(candidate);
           return true;
         };
-        if (!planner_->reboundReplan(Vec3::Zero(), candidate_goal, check, candidate_deadline))
+        if (!planner_->reboundReplan(Vec3::Zero(), candidate_goal, check, candidate_deadline,
+                                     reasonableGoalPathLength(candidate_goal)))
           return false;
         published_goal = candidate_goal;
         return true;
