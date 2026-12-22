@@ -715,8 +715,7 @@ private:
   }
 
   std::vector<Vec3> addDynamicObstacleMargin(const std::vector<TerrainPoint> &obstacles,
-                                             const Eigen::Isometry3d &world_from_planning,
-                                             std::vector<Vec3> &occupied) const
+                                             const Eigen::Isometry3d &world_from_planning) const
   {
     if (!previous_observation_ || !terrain_->observation)
       return {};
@@ -738,7 +737,7 @@ private:
           offsets.push_back(offset);
       }
 
-    std::vector<Vec3> moving;
+    std::vector<Vec3> occupied;
     for (const auto &obstacle : obstacles)
     {
       const Vec3 world = world_from_planning * obstacle.position;
@@ -752,7 +751,6 @@ private:
       if (seen)
         continue;
 
-      moving.emplace_back(obstacle.position.x(), obstacle.position.y(), 0.0);
       for (const auto &offset : offsets)
       {
         const Eigen::Vector2d extra = obstacle.position.head<2>() + offset;
@@ -761,7 +759,7 @@ private:
           occupied.emplace_back(extra.x(), extra.y(), 0.0);
       }
     }
-    return moving;
+    return occupied;
   }
 
   void publishCrop(const std::vector<TerrainPoint> &obstacles, const std_msgs::msg::Header &header,
@@ -1474,9 +1472,7 @@ private:
     map_->reset();
     map_->insertPointCloud(occupied);
     const bool current_motion_free = isCurrentMotionFree(odom, planning_from_world);
-    std::vector<Vec3> dynamic_occupied;
-    const auto moving_obstacles = addDynamicObstacleMargin(obstacles, world_from_planning,
-                                                          dynamic_occupied);
+    const auto dynamic_occupied = addDynamicObstacleMargin(obstacles, world_from_planning);
     map_->insertPointCloud(dynamic_occupied);
 
     const bool intermediate = !target->final_approach || distance > horizon_;
@@ -1546,46 +1542,13 @@ private:
         published_goal = candidate;
         return true;
       };
-      const auto pullOut = [&]() {
+      if (output.poses.empty() && rear_obstacle)
+      {
         const double bias = std::copysign(0.2, goal.y());
         for (const double forward : {0.8, 0.6, 0.45})
           if (tryGoal({forward, 0.0, 0.0}) || tryGoal({forward, bias, 0.0}) ||
               tryGoal({forward, -bias, 0.0}))
             break;
-      };
-      if (output.poses.empty() && rear_obstacle)
-        pullOut();
-
-      if (output.poses.empty() && intermediate && !moving_obstacles.empty())
-      {
-        const Vec3 ahead = goal.normalized();
-        const Vec3 left(-ahead.y(), ahead.x(), 0.0);
-        double lateral_sum = 0.0;
-        int nearby = 0;
-        for (const auto &obstacle : moving_obstacles)
-        {
-          const double along = obstacle.dot(ahead);
-          const double lateral = obstacle.dot(left);
-          if (along > 0.0 && along < horizon_ + 0.5 &&
-              std::abs(lateral) < footprint_width_ / 2.0 + 2.0 * dynamic_obstacle_margin_)
-          {
-            lateral_sum += lateral;
-            ++nearby;
-          }
-        }
-        if (nearby > 0)
-        {
-          // Start the detour before the obstacle enters the nominal lookahead.
-          const double route_lateral = corridor.empty() ? 0.0 :
-              left.dot(planning_from_world * corridor.front());
-          const double side = std::abs(route_lateral) > map_->getResolution() ?
-              -std::copysign(1.0, route_lateral) : -std::copysign(1.0, lateral_sum);
-          const double offset = footprint_width_ + 2.0 * dynamic_obstacle_margin_;
-          // Give the follower room to shed forward speed as it turns away.
-          const double setback = std::min(distance, map_->getResolution());
-          if (!tryGoal(-setback * ahead + side * offset * left) && side * left.x() > 0.5)
-            pullOut();
-        }
       }
       if (output.poses.empty() && !tryGoal(goal) && intermediate)
       {
@@ -1599,9 +1562,6 @@ private:
           if (tryGoal(goal - offset * lateral) || tryGoal(goal + offset * lateral))
             break;
       }
-      if (output.poses.empty() && sharply_off_heading && !rear_obstacle)
-        pullOut();
-
       if (output.poses.empty() && allow_short_approach)
       {
         // When the target footprint is obstructed, approach it in stages.

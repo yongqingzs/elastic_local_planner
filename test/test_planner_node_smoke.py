@@ -391,6 +391,30 @@ class TestPlannerNode(unittest.TestCase):
                            initial.header.stamp.sec * 10**9 + initial.header.stamp.nanosec)
         self.wait_for_path(obstacle_cluster(0.4, 0.0), None, lambda path: not path.poses)
 
+    def test_inputs_turnaround_without_rear_obstacle(self):
+        empty_route = self.make_path([])
+        stopped = lambda path: not path.poses
+        moving = lambda path: len(path.poses) > 2
+
+        with self.subTest('new obstacle beside the route'):
+            clear = [(4.0, 0.0, 0.0, 1.0)]
+            self.wait_for_path(clear, empty_route, stopped, min_delay=0.2)
+            route = self.make_path([(10.0, 0.0), (10.0, -4.0)])
+            path = self.wait_for_path(clear + obstacle_cluster(-1.8, 0.85), route, moving)
+            endpoint = path.poses[-1].pose.position
+            self.assertAlmostEqual(endpoint.x, -3.0, places=4)
+            self.assertAlmostEqual(endpoint.y, 0.0, places=4)
+
+        with self.subTest('obstructed terminal goal'):
+            obstacle = obstacle_cluster(-2.9, 0.0)
+            self.wait_for_path(obstacle, empty_route, stopped, min_delay=0.2)
+            route = self.make_path([(10.0, 0.0), (10.0, -2.9)])
+            path = self.wait_for_path(obstacle, route, moving)
+            endpoint = path.poses[-1].pose.position
+            self.assertGreater(endpoint.x, -2.9)
+            self.assertLess(endpoint.x, -0.8)
+            self.assertAlmostEqual(endpoint.y, 0.0, places=4)
+
     def call(self, service, name, request):
         client = self.node.create_client(service, name)
         self.addCleanup(self.node.destroy_client, client)
