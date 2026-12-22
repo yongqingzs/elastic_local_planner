@@ -88,8 +88,9 @@ namespace elastic_local_planner
   }
 
   std::vector<std::vector<Eigen::Vector3d>> BsplineOptimizer::initControlPoints(
-      const Eigen::MatrixXd &points)
+      const Eigen::MatrixXd &points, DynAStar::Deadline deadline)
   {
+    deadline_ = deadline;
     cps_.clearance = dist0_;
     cps_.resize(0);
     if (points.rows() != 3 || points.cols() <= 2 * order_ || !points.allFinite())
@@ -106,6 +107,8 @@ namespace elastic_local_planner
     // to initialize the obstacle constraint directions.
     for (int i = 1; i < cps_.size; ++i)
     {
+      if (std::chrono::steady_clock::now() >= deadline_)
+        break;
       if (grid_map_->isSegmentFree(cps_.points.col(i - 1), cps_.points.col(i)))
         continue;
       const int first = i - 1;
@@ -120,7 +123,7 @@ namespace elastic_local_planner
 
   std::vector<Eigen::Vector3d> BsplineOptimizer::addCollisionDirections(int first, int last)
   {
-    if (a_star_.search(cps_.points.col(first), cps_.points.col(last), true) != AStarResult::Success)
+    if (a_star_.search(cps_.points.col(first), cps_.points.col(last), true, deadline_) != AStarResult::Success)
       return {};
     const auto &path = a_star_.getPath();
     const Eigen::Vector3d midpoint = (cps_.points.col(first) + cps_.points.col(last)) * 0.5;
@@ -178,7 +181,7 @@ namespace elastic_local_planner
     BsplineOptimizer *opt = reinterpret_cast<BsplineOptimizer *>(func_data);
 
 
-    return opt->force_stop_type_ == STOP_FOR_REBOUND;
+    return opt->force_stop_type_ == STOP_FOR_REBOUND || std::chrono::steady_clock::now() >= opt->deadline_;
   }
 
   double BsplineOptimizer::costFunctionRebound(void *func_data, const double *x, double *grad, const int n)
@@ -538,6 +541,8 @@ namespace elastic_local_planner
   {
     for (int i = order_; i < cps_.size - order_; ++i)
     {
+      if (std::chrono::steady_clock::now() >= deadline_)
+        return;
       if (grid_map_->getInflateOccupancy(cps_.points.col(i)) == 0 ||
           !cps_.direction[i].empty())
         continue;
@@ -601,6 +606,8 @@ namespace elastic_local_planner
     int collision_retries = 0;
     for (int attempt = 0; attempt < 24; ++attempt)
     {
+      if (std::chrono::steady_clock::now() >= deadline_)
+        return false;
       iter_num_ = 0;
       force_stop_type_ = DONT_STOP;
       std::copy_n(cps_.points.data() + 3 * order_, variable_num_, variables.data());

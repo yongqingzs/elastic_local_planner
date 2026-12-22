@@ -40,6 +40,6 @@ colcon test-result --verbose
 ## Notes
 
 - Tested on the development machine (edge device currently offline). Edge CPU/memory profiling is still pending before deployment.
-- Terrain-observation-based global blockage replanning is not yet implemented.
+- With blockage confirmation enabled by the navigation segment, Elastic reports observed obstacles along the current reference corridor on `/local_planner/global_blockage`. The report uses the original terrain frame and timestamp. Navigation resumes on a newer leased path that acknowledges that observation.
 - Open-loop datasets with frequent obstacles already inside the starting footprint emit empty `/local_path` safely on those frames.
 - Open-loop replay requires the recorded plan to use the odometry world frame.

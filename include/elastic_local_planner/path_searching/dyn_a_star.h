@@ -2,6 +2,7 @@
 // Adapted for standalone use from the upstream ROS 1 planner.
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <vector>
 
@@ -15,12 +16,14 @@ enum class AStarResult { Success, InvalidEndpoints, NoPath };
 class DynAStar
 {
 public:
+  using Deadline = std::chrono::steady_clock::time_point;
+
   // By default, search in XY with Z interpolated from the endpoints.
   explicit DynAStar(std::shared_ptr<const LocalGridMap> map, bool search_3d = false);
 
   // Rebound can ask to extend a segment out of occupied endpoint cells.
   AStarResult search(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
-                     bool adjust_occupied_endpoints = false);
+                     bool adjust_occupied_endpoints = false, Deadline deadline = Deadline::max());
   const std::vector<Eigen::Vector3d> &getPath() const { return path_; }
 
 private:

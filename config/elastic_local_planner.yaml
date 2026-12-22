@@ -7,6 +7,10 @@ elastic_local_planner_node:
 
     replan_rate_hz: 10.0
     min_replan_period: 0.05
+    # Bound candidate search and retain a clear path briefly between solves (seconds).
+    planning_budget: 0.07
+    path_reuse_timeout: 0.45
+    terminal_approach_fallback: true
     # Limits on both header age and time since reception (seconds).
     terrain_timeout: 0.4
     odom_timeout: 0.5

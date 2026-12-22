@@ -97,8 +97,25 @@ struct TerrainSample
   Clock::time_point received;
   std::vector<TerrainPoint> points;
   Eigen::Isometry3d world_from_cloud;
+  std::string cloud_frame;
   std::string world_frame;
   std::optional<TerrainObservation> observation;
+};
+
+struct CommittedPath
+{
+  Path path;
+  Path::ConstSharedPtr reference;
+  Eigen::Isometry3d world_from_planning;
+  Clock::time_point created;
+  std::string world_frame, event_session;
+  bool terminal;
+};
+
+struct BlockageObservation
+{
+  std::vector<TerrainPoint> points;
+  Vec3 direction;
 };
 
 std::int64_t stampOf(const std_msgs::msg::Header &header)
@@ -155,6 +172,9 @@ public:
     if (period.count() < 1e-9 || period.count() > 3600.0)
       throw std::invalid_argument("replan_rate_hz is outside the timer range");
     min_replan_period_ = nonnegativeParameter("min_replan_period", 0.05);
+    planning_budget_ = positiveParameter("planning_budget", 0.07);
+    path_reuse_timeout_ = nonnegativeParameter("path_reuse_timeout", 0.45);
+    terminal_approach_fallback_ = declare_parameter<bool>("terminal_approach_fallback", true);
 
     terrain_filter_.radius = positiveParameter("local_map_radius", 5.0);
     terrain_filter_.min_height = declare_parameter<double>("terrain_min_height", -1.0);
@@ -294,6 +314,7 @@ private:
     nav_state_pub_ = create_publisher<UInt8>("/local_planner/navigation_state", latched);
     motion_block_pub_ = create_publisher<Status>("/local_planner/motion_block_state", 10);
     replan_pub_ = create_publisher<Status>("/local_planner/replan_request", 10);
+    blockage_cloud_pub_ = create_publisher<Cloud>("/local_planner/global_blockage", 5);
     obstacle_pub_ = create_publisher<String>("/navigation/obstacle_policy_state", latched);
     publishNavigationState();
     mode_command::publish(obstacle_pub_, "policy", "avoid");
@@ -457,6 +478,8 @@ private:
     event_wait_since_ = Clock::now();
     event_wait_revision_.reset();
     event_wait_block_ = MotionBlock::NONE;
+    event_blockage_cloud_.reset();
+    event_recovery_origin_.reset();
     event_deviation_since_.reset();
   }
 
@@ -497,6 +520,7 @@ private:
 
   void publishStop()
   {
+    committed_path_.reset();
     Path stopped;
     stopped.header.stamp = now();
     stopped.header.frame_id = body_frame_;
@@ -507,6 +531,9 @@ private:
   {
     monitor_.reset();
     blocked_since_.reset();
+    observed_blockage_since_.reset();
+    blockage_wait_since_.reset();
+    blockage_passable_since_.reset();
   }
 
   void resetRoute(NavigationState state)
@@ -520,6 +547,8 @@ private:
     event_wait_since_.reset();
     event_wait_revision_.reset();
     event_wait_block_ = MotionBlock::NONE;
+    event_blockage_cloud_.reset();
+    event_recovery_origin_.reset();
     event_deviation_since_.reset();
     adapted_path_.reset();
     global_reference_ = {};
@@ -661,7 +690,7 @@ private:
         world_from_body_at_cloud;
     previous_observation_ = terrain_ ? std::move(terrain_->observation) : std::nullopt;
     terrain_ = TerrainSample{stamp, cloud_received_, std::move(*points), world_from_cloud,
-                             odom.world_frame, std::nullopt};
+                             cloud->header.frame_id, odom.world_frame, std::nullopt};
     if (dynamic_obstacle_margin_ > 0.0)
     {
       const auto world_from_level = worldFromLevelBody(world_from_body_at_cloud);
@@ -781,8 +810,102 @@ private:
     return !configured_ || event_path_.ownedBy(config_.task_id, config_.segment_id);
   }
 
+  std::optional<BlockageObservation> routeBlockage(
+      const std::vector<TerrainPoint> &obstacles, const std::vector<Vec3> &corridor,
+      const Eigen::Isometry3d &planning_from_world) const
+  {
+    const double start_clearance = std::hypot(footprint_length_, footprint_width_) / 2.0;
+    for (std::size_t i = 1; i < corridor.size(); ++i)
+    {
+      const auto start = (planning_from_world * corridor[i - 1]).head<2>().eval();
+      const Eigen::Vector2d delta = (planning_from_world * corridor[i]).head<2>() - start;
+      const double length = delta.norm();
+      if (length < 1e-6)
+        continue;
+      const Eigen::Vector2d direction = delta / length;
+      const Eigen::Vector2d normal(-direction.y(), direction.x());
+      std::vector<const TerrainPoint *> hits;
+      const TerrainPoint *nearest = nullptr;
+      double station = length + footprint_length_;
+      for (const auto &obstacle : obstacles)
+      {
+        const auto xy = obstacle.position.head<2>();
+        const Eigen::Vector2d offset = xy - start;
+        const double along = direction.dot(offset);
+        if (obstacle.intensity < 0.0 || xy.norm() <= start_clearance || direction.dot(xy) <= 0.0 ||
+            along < -footprint_length_ / 2.0 || along > length + footprint_length_ / 2.0 ||
+            std::abs(offset.dot(normal)) > footprint_width_ / 2.0)
+          continue;
+        hits.push_back(&obstacle);
+        if (along < station)
+        {
+          station = along;
+          nearest = &obstacle;
+        }
+      }
+      if (!nearest)
+        continue;
+
+      BlockageObservation observation{{}, {direction.x(), direction.y(), 0.0}};
+      // The global layer derives a transverse blockage from this station and
+      // checks the reported points against its own recent terrain frames.
+      for (const auto *hit : hits)
+        if (direction.dot((hit->position - nearest->position).head<2>()) <=
+            2.0 * map_->getResolution())
+          observation.points.push_back(*hit);
+      return observation;
+    }
+    return std::nullopt;
+  }
+
+  Cloud blockageCloud(const BlockageObservation &observation,
+                      const Eigen::Isometry3d &world_from_planning) const
+  {
+    Cloud cloud;
+    cloud.header.frame_id = terrain_->cloud_frame;
+    cloud.header.stamp = rclcpp::Time(terrain_->stamp);
+    const Eigen::Isometry3d cloud_from_planning = terrain_->world_from_cloud.inverse() *
+        world_from_planning;
+    const Vec3 direction = cloud_from_planning.linear() * observation.direction;
+    const auto yaw_in_cloud = static_cast<float>(std::atan2(direction.y(), direction.x()));
+    sensor_msgs::PointCloud2Modifier modifier(cloud);
+    modifier.setPointCloud2Fields(5,
+        "x", 1, sensor_msgs::msg::PointField::FLOAT32,
+        "y", 1, sensor_msgs::msg::PointField::FLOAT32,
+        "z", 1, sensor_msgs::msg::PointField::FLOAT32,
+        "intensity", 1, sensor_msgs::msg::PointField::FLOAT32,
+        "blockage_path_yaw", 1, sensor_msgs::msg::PointField::FLOAT32);
+    modifier.resize(observation.points.size());
+    cloud.is_dense = true;
+    sensor_msgs::PointCloud2Iterator<float> x(cloud, "x"), y(cloud, "y"), z(cloud, "z"),
+        intensity(cloud, "intensity"), yaw(cloud, "blockage_path_yaw");
+    for (const auto &sample : observation.points)
+    {
+      const Vec3 point = cloud_from_planning * sample.position;
+      *x = point.x();
+      *y = point.y();
+      *z = point.z();
+      *intensity = sample.intensity;
+      *yaw = yaw_in_cloud;
+      ++x;
+      ++y;
+      ++z;
+      ++intensity;
+      ++yaw;
+    }
+    return cloud;
+  }
+
   void publishReplan(const std::string &reason)
   {
+    std::int64_t observation_stamp = 0;
+    if (reason == "blocked" && event_blockage_cloud_)
+    {
+      observation_stamp = stampOf(event_blockage_cloud_->header);
+      if (observation_stamp <= terrain_reset_stamp_)
+        return;
+      blockage_cloud_pub_->publish(*event_blockage_cloud_);
+    }
     Status message;
     message.name = "local_planner_replanning";
     message.message = reason;
@@ -792,7 +915,8 @@ private:
         std::to_string(eventOwned() ? event_path_.revision() : 0));
     message.values.emplace_back().set__key("session_id").set__value(
         eventOwned() ? event_path_.session() : event_session_);
-    message.values.emplace_back().set__key("observation_stamp_ns").set__value("0");
+    message.values.emplace_back().set__key("observation_stamp_ns").set__value(
+        std::to_string(observation_stamp));
     replan_pub_->publish(message);
   }
 
@@ -818,24 +942,100 @@ private:
     motion_block_pub_->publish(message);
   }
 
-  void observeMotion(Clock::time_point tick, const OdometrySample &odom, bool found)
+  void observeConfirmedBlockage(Clock::time_point tick, const OdometrySample &odom, bool found,
+                               MotionBlock block, const std::vector<TerrainPoint> *obstacles,
+                               const std::vector<Vec3> *corridor,
+                               const Eigen::Isometry3d *world_from_planning)
+  {
+    const double time = seconds(tick);
+    const Eigen::Vector2d position = odom.world_from_body.translation().head<2>();
+    if (found && block == MotionBlock::NONE)
+    {
+      observed_blockage_since_.reset();
+      if (!blockage_passable_since_)
+        blockage_passable_since_ = time;
+      if (time - *blockage_passable_since_ >= 1.0)
+        blockage_wait_since_.reset();
+      return;
+    }
+    blockage_passable_since_.reset();
+    if (!blockage_wait_since_)
+      blockage_wait_since_ = time;
+    if (time - *blockage_wait_since_ >= event_blockage_max_wait_)
+    {
+      if (block == MotionBlock::NONE)
+      {
+        publishBlockage(MotionBlock::NO_PATH);
+        block = MotionBlock::NO_PATH;
+      }
+      failNavigation(tick, block);
+      return;
+    }
+
+    const auto observation = obstacles && corridor && world_from_planning && terrain_ &&
+        terrain_->cloud_frame == odom.child_frame ?
+        routeBlockage(*obstacles, *corridor, world_from_planning->inverse()) : std::nullopt;
+    if (!observation)
+    {
+      observed_blockage_since_.reset();
+      return;
+    }
+
+    if (!observed_blockage_since_ || (position - observed_blockage_origin_).norm() >= 0.75)
+    {
+      observed_blockage_since_ = time;
+      observed_blockage_origin_ = position;
+      observed_blockage_initial_stamp_ = terrain_->stamp;
+    }
+    if (block != MotionBlock::NONE && terrain_->stamp > observed_blockage_initial_stamp_ &&
+        time - *observed_blockage_since_ >= event_blockage_confirm_)
+    {
+      event_blockage_cloud_ = blockageCloud(*observation, *world_from_planning);
+      if (!event_recovery_origin_)
+        event_recovery_origin_ = position;
+      publishReplan("blocked");
+      waitForEventReplan(tick, "blocked");
+    }
+  }
+
+  void observeMotion(Clock::time_point tick, const OdometrySample &odom, bool found,
+                     const std::vector<TerrainPoint> *obstacles = nullptr,
+                     const std::vector<Vec3> *corridor = nullptr,
+                     const Eigen::Isometry3d *world_from_planning = nullptr)
   {
     if (!monitor_enabled_ || !configured_ || config_.task_id == 0)
       return;
     const double time = seconds(tick);
     const auto &position = odom.world_from_body.translation();
+    if (found && event_recovery_origin_ &&
+        (position.head<2>() - *event_recovery_origin_).norm() >= 0.25)
+    {
+      publishReplan("progress");
+      event_recovery_origin_.reset();
+    }
     const auto block = monitor_.observe(time, position.x(), position.y(), found);
     if (block == MotionBlock::NONE)
-    {
       blocked_since_.reset();
-      return;
-    }
-    if (!blocked_since_ || block != block_reason_)
+    const bool newly_blocked = block != MotionBlock::NONE &&
+        (!blocked_since_ || block != block_reason_);
+    if (newly_blocked)
     {
       blocked_since_ = time;
       block_reason_ = block;
       if (block == MotionBlock::NO_PATH)
         publishBlockage(block);
+    }
+    if (!event_session_.empty() && event_blockage_confirm_ > 0.0)
+    {
+      observeConfirmedBlockage(tick, odom, found, block, obstacles, corridor, world_from_planning);
+      return;
+    }
+    if (block == MotionBlock::NONE)
+      return;
+    if (newly_blocked)
+    {
+      if (!event_session_.empty() && !event_recovery_origin_)
+        event_recovery_origin_ = position.head<2>();
       publishReplan("blocked");
       waitForEventReplan(tick, "blocked");
     }
@@ -925,6 +1125,75 @@ private:
     return candidate.poses.size() > 1;
   }
 
+  Path remainingPath(const Header &header, const Eigen::Isometry3d &planning_from_world,
+                     Clock::time_point tick, const Path::ConstSharedPtr &reference, bool leased,
+                     bool terminal) const
+  {
+    Path remaining;
+    remaining.header = header;
+    if (!committed_path_ || path_reuse_timeout_ == 0 ||
+        !fresh(committed_path_->created, tick, path_reuse_timeout_) ||
+        committed_path_->world_frame != adapted_frame_ || committed_path_->terminal != terminal)
+      return remaining;
+    const auto &previous = *committed_path_;
+    if (leased ? (previous.event_session != event_path_.session() ||
+                  stampOf(previous.reference->header) != stampOf(reference->header)) :
+        (!previous.event_session.empty() ||
+         (previous.reference != reference && *previous.reference != *reference)))
+      return remaining;
+    const Eigen::Isometry3d planning_from_previous = planning_from_world * previous.world_from_planning;
+    std::vector<Vec3> points;
+    points.reserve(previous.path.poses.size());
+    for (const auto &pose : previous.path.poses)
+    {
+      auto point = Vec3(planning_from_previous * positionOf(pose.pose.position));
+      point.z() = 0;
+      points.push_back(point);
+    }
+    // Only project onto the start of the old path. This prevents a crossing
+    // or a nearby later turn from skipping the intervening part of the path.
+    const double projection_window = planning_from_previous.translation().head<2>().norm() + 0.25;
+    double closest = 0.12 * 0.12;
+    double arc = 0.0;
+    std::size_t edge = 0;
+    Vec3 projected = Vec3::Zero();
+    for (std::size_t i = 1; i < points.size() && arc < projection_window; ++i)
+    {
+      const Vec3 delta = points[i] - points[i - 1];
+      const double length = delta.norm();
+      if (length < 1e-8)
+        continue;
+      const double offset = std::clamp(-points[i - 1].dot(delta) / length, 0.0,
+                                       std::min(length, projection_window - arc));
+      const Vec3 point = points[i - 1] + (offset / length) * delta;
+      if (point.squaredNorm() < closest)
+      {
+        closest = point.squaredNorm();
+        edge = i;
+        projected = point;
+      }
+      arc += length;
+    }
+    if (edge == 0 || (points.back() - projected).head<2>().norm() < 4 * path_spacing_)
+      return remaining;
+
+    const auto append = [&](const Vec3 &point, const geometry_msgs::msg::Quaternion &orientation) {
+      const double yaw = 2.0 * std::atan2(orientation.z, orientation.w) + yawOf(planning_from_previous);
+      auto &pose = remaining.poses.emplace_back();
+      pose.header = header;
+      pose.pose.position = makePoint(header, point).point;
+      pose.pose.orientation.z = std::sin(yaw / 2);
+      pose.pose.orientation.w = std::cos(yaw / 2);
+    };
+    append(projected, previous.path.poses[edge - 1].pose.orientation);
+    for (std::size_t i = edge; i < points.size(); ++i)
+      if (i > edge || (points[i] - projected).squaredNorm() > 1e-12)
+        append(points[i], previous.path.poses[i].pose.orientation);
+    if (!isSampledPathFree(remaining))
+      remaining.poses.clear();
+    return remaining;
+  }
+
   bool isCurrentMotionFree(const OdometrySample &odom,
                            const Eigen::Isometry3d &planning_from_world) const
   {
@@ -1000,16 +1269,23 @@ private:
   {
     if (event_session_.empty())
       return true;
-    if (leased_path && (!event_wait_revision_ || event_path_.revision() > *event_wait_revision_))
+    const auto observation_stamp = event_blockage_cloud_ ? stampOf(event_blockage_cloud_->header) : 0;
+    const bool observation_acknowledged = observation_stamp == 0 ||
+        (observation_stamp > terrain_reset_stamp_ && observation_stamp == event_path_.blockageStamp());
+    if (leased_path && (!event_wait_revision_ ||
+        (event_path_.revision() > *event_wait_revision_ && observation_acknowledged)))
     {
+      if (event_wait_revision_)
+        resetBlockage();
       event_wait_since_.reset();
       event_wait_revision_.reset();
       event_wait_block_ = MotionBlock::NONE;
+      event_blockage_cloud_.reset();
       return true;
     }
     if (!event_wait_since_)
       event_wait_since_ = tick;
-    if (event_wait_revision_ && event_path_.revision() == *event_wait_revision_ &&
+    if (event_wait_revision_ && (event_path_.revision() == *event_wait_revision_ || event_blockage_cloud_) &&
         tick >= next_event_request_)
     {
       publishReplan(event_wait_reason_);
@@ -1117,11 +1393,14 @@ private:
       follower_goal.pose.position.y = target->position.y();
       follower_goal.pose.position.z = target->position.z();
     }
-    goal_state_pub_->publish(String().set__data(encodeGoalState(
-        {config_.task_id, config_.segment_id, follower_goal, target->final_approach})));
+    const auto publishFollowerGoal = [&](bool final_approach) {
+      goal_state_pub_->publish(String().set__data(encodeGoalState(
+          {config_.task_id, config_.segment_id, follower_goal, final_approach})));
+    };
     if (!terrainFresh(odom))
     {
       resetBlockage();
+      publishFollowerGoal(target->final_approach);
       return output;
     }
     if (!event_session_.empty() && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID &&
@@ -1131,6 +1410,7 @@ private:
         event_deviation_since_ = tick;
       if (tick - *event_deviation_since_ >= std::chrono::duration<double>(event_deviation_confirm_))
       {
+        publishFollowerGoal(target->final_approach);
         publishReplan("deviation");
         waitForEventReplan(tick, "deviation");
         event_deviation_since_.reset();
@@ -1153,6 +1433,7 @@ private:
       if (!aligning_yaw)
       {
         resetBlockage();
+        publishFollowerGoal(true);
         setState(NavigationState::SUCCEEDED);
         return output;
       }
@@ -1166,6 +1447,7 @@ private:
     const double distance = goal.norm();
     if (!std::isfinite(distance) || (distance < 1e-8 && !aligning_yaw))
     {
+      publishFollowerGoal(target->final_approach);
       observeMotion(tick, odom, false);
       return output;
     }
@@ -1196,20 +1478,11 @@ private:
     const auto moving_obstacles = addDynamicObstacleMargin(obstacles, world_from_planning,
                                                           dynamic_occupied);
     map_->insertPointCloud(dynamic_occupied);
-    const double cost_threshold = terrain_filter_.cost_traversity_thresh;
-    const double cost_range = cost_threshold - terrain_filter_.obstacle_height_thresh;
-    if (traversability_cost_weight_ > 0.0 && cost_range > 0.0)
-    {
-      const auto soft_points = cropSoftCostPoints(terrain_->points, planning_from_cloud, terrain_filter_);
-      for (const auto &point : soft_points)
-      {
-        const double cost = (cost_threshold - point.intensity) / cost_range;
-        map_->setSoftCost({point.position.x(), point.position.y(), 0.0}, cost);
-      }
-    }
 
     const bool intermediate = !target->final_approach || distance > horizon_;
     Vec3 published_goal = goal;
+    bool reused = false;
+    bool short_approach = false;
 
     if (aligning_yaw)
     {
@@ -1227,6 +1500,30 @@ private:
     }
     else if (map_->getInflateOccupancy(Vec3::Zero()) == 0 && current_motion_free)
     {
+      const bool sharply_off_heading = goal.x() < 0.0 || std::abs(std::atan2(goal.y(), goal.x())) > 1.2;
+      // Avoid asking the follower to start reversing into a nearby rear wall.
+      const bool rear_obstacle = sharply_off_heading &&
+          std::any_of(obstacles.begin(), obstacles.end(), [&](const TerrainPoint &obstacle) {
+            return obstacle.position.x() < 0.0 &&
+                obstacle.position.x() >= -footprint_length_ / 2.0 - 2.0 * map_->getResolution() &&
+                std::abs(obstacle.position.y()) <= footprint_width_ / 2.0 + 2.0 * map_->getResolution();
+          });
+      if (!rear_obstacle)
+        output = remainingPath(header, planning_from_world, tick, active_path, bool(leased_path), !intermediate);
+      reused = !output.poses.empty();
+      if (reused)
+        published_goal = positionOf(output.poses.back().pose.position);
+      const double cost_threshold = terrain_filter_.cost_traversity_thresh;
+      const double cost_range = cost_threshold - terrain_filter_.obstacle_height_thresh;
+      if (!reused && traversability_cost_weight_ > 0.0 && cost_range > 0.0)
+      {
+        const auto soft_points = cropSoftCostPoints(terrain_->points, planning_from_cloud, terrain_filter_);
+        for (const auto &point : soft_points)
+        {
+          const double cost = (cost_threshold - point.intensity) / cost_range;
+          map_->setSoftCost({point.position.x(), point.position.y(), 0.0}, cost);
+        }
+      }
       const auto check = [&](const UniformBspline &spline) {
         auto candidate = sampleBodyPath(spline, Eigen::Isometry3d::Identity(), header, path_spacing_);
         if (!isSampledPathFree(candidate))
@@ -1237,13 +1534,18 @@ private:
       // The follower uses path geometry and manages velocity itself. Pinning
       // the measured velocity here can keep steering in the previous direction
       // on each replan even when the next free path turns back toward the route.
+      const auto budget = std::chrono::duration<double>(planning_budget_);
+      const auto deadline = tick + std::chrono::duration_cast<Clock::duration>(budget);
+      const bool allow_short_approach = terminal_approach_fallback_ && !intermediate &&
+          distance > std::max(0.8, 2.0 * tolerance);
+      auto candidate_deadline = allow_short_approach ?
+          tick + std::chrono::duration_cast<Clock::duration>(0.75 * budget) : deadline;
       const auto tryGoal = [&](const Vec3 &candidate) {
-        if (!planner_->reboundReplan(Vec3::Zero(), candidate, check))
+        if (!planner_->reboundReplan(Vec3::Zero(), candidate, check, candidate_deadline))
           return false;
         published_goal = candidate;
         return true;
       };
-      const bool sharply_off_heading = goal.x() < 0.0 || std::abs(std::atan2(goal.y(), goal.x())) > 1.2;
       const auto pullOut = [&]() {
         const double bias = std::copysign(0.2, goal.y());
         for (const double forward : {0.8, 0.6, 0.45})
@@ -1251,14 +1553,7 @@ private:
               tryGoal({forward, -bias, 0.0}))
             break;
       };
-      // Avoid asking the follower to start reversing into a nearby rear wall.
-      const bool rear_obstacle = sharply_off_heading &&
-          std::any_of(obstacles.begin(), obstacles.end(), [&](const TerrainPoint &obstacle) {
-            return obstacle.position.x() < 0.0 &&
-                obstacle.position.x() >= -footprint_length_ / 2.0 - 2.0 * map_->getResolution() &&
-                std::abs(obstacle.position.y()) <= footprint_width_ / 2.0 + 2.0 * map_->getResolution();
-          });
-      if (rear_obstacle)
+      if (output.poses.empty() && rear_obstacle)
         pullOut();
 
       if (output.poses.empty() && intermediate && !moving_obstacles.empty())
@@ -1299,18 +1594,48 @@ private:
         const Vec3 lateral = Vec3(-goal.y(), goal.x(), 0.0).normalized();
         const double resolution = map_->getResolution();
         const double max_offset = std::sqrt(usable_radius_ * usable_radius_ - goal.squaredNorm());
-        for (double offset = resolution; offset < max_offset; offset += resolution)
+        for (double offset = resolution; offset < max_offset && Clock::now() < candidate_deadline;
+            offset += resolution)
           if (tryGoal(goal - offset * lateral) || tryGoal(goal + offset * lateral))
             break;
       }
       if (output.poses.empty() && sharply_off_heading && !rear_obstacle)
         pullOut();
+
+      if (output.poses.empty() && allow_short_approach)
+      {
+        // When the target footprint is obstructed, approach it in stages.
+        // Re-evaluate the true terminal on each cycle and leave room to stop
+        // before its occupied cells. Both stages use the same path checks.
+        candidate_deadline = deadline;
+        for (const double fraction : {0.65, 0.45})
+        {
+          const auto prefix = reference.corridor(distance * fraction);
+          if (prefix.empty())
+            continue;
+          Vec3 candidate = planning_from_world * prefix.back();
+          candidate.z() = 0.0;
+          if (candidate.norm() > 4 * path_spacing_ && (goal - candidate).norm() < distance &&
+              tryGoal(candidate))
+          {
+            short_approach = true;
+            break;
+          }
+        }
+      }
     }
 
     auto world_header = header;
     world_header.frame_id = odom.world_frame;
     goal_pub_->publish(makePoint(world_header, world_from_planning * published_goal));
     body_goal_pub_->publish(makePoint(header, published_goal));
+    if (short_approach)
+    {
+      follower_goal.header.stamp = header.stamp;
+      const auto endpoint = makePoint(world_header, world_from_planning * published_goal);
+      follower_goal.pose.position = endpoint.point;
+    }
+    publishFollowerGoal(target->final_approach && !short_approach);
 
     const auto finished = Clock::now();
     const auto finished_stamp = now().nanoseconds();
@@ -1328,13 +1653,19 @@ private:
     }
     else
     {
-      observeMotion(tick, odom, !output.poses.empty());
+      observeMotion(tick, odom, !output.poses.empty(), &obstacles, &corridor, &world_from_planning);
       if (state_ == NavigationState::FAILED || event_wait_revision_)
         output.poses.clear();
     }
-    RCLCPP_DEBUG(get_logger(), "Planning cycle %.3f ms (%zu poses)",
+    if (output.poses.size() >= 2 && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID &&
+        !reused && !short_approach)
+      committed_path_ = CommittedPath{output, active_path, world_from_planning, tick, odom.world_frame,
+                                      leased_path ? event_path_.session() : std::string{}, !intermediate};
+    else if (short_approach)
+      committed_path_.reset();
+    RCLCPP_DEBUG(get_logger(), "Planning cycle %.3f ms (%zu poses), retained=%d, terminal approach=%d",
                  std::chrono::duration<double, std::milli>(Clock::now() - tick).count(),
-                 output.poses.size());
+                 output.poses.size(), reused, short_approach);
     return output;
   }
 
@@ -1362,6 +1693,8 @@ private:
         event.frame_id = body_frame_;
         turn_preview_pub_->publish(event);
       }
+      else
+        committed_path_.reset();
       path_pub_->publish(output);
     }
     catch (const std::exception &error)
@@ -1369,9 +1702,7 @@ private:
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "Planning failed: %s", error.what());
       if (state_ == NavigationState::RUNNING && !odometry_.empty())
         observeMotion(tick, odometry_.back(), false);
-      Path stopped;
-      stopped.header = header;
-      path_pub_->publish(stopped);
+      publishStop();
     }
   }
 
@@ -1380,6 +1711,9 @@ private:
   double usable_radius_, footprint_length_, footprint_width_;
   double max_vertical_distance_, dynamic_obstacle_margin_, dynamic_obstacle_max_age_;
   double replan_period_, min_replan_period_;
+  double planning_budget_, path_reuse_timeout_;
+  bool terminal_approach_fallback_;
+  std::optional<CommittedPath> committed_path_;
   std::optional<Clock::time_point> last_replan_time_;
   TerrainFilter terrain_filter_;
   double traversability_cost_weight_;
@@ -1409,6 +1743,10 @@ private:
   std::uint8_t obstacle_policy_{Configure::Request::OBSTACLE_AVOID};
   NavigationState state_{NavigationState::IDLE};
   MotionBlockMonitor monitor_;
+  std::optional<double> observed_blockage_since_;
+  Eigen::Vector2d observed_blockage_origin_{Eigen::Vector2d::Zero()};
+  std::int64_t observed_blockage_initial_stamp_{0};
+  std::optional<double> blockage_wait_since_, blockage_passable_since_;
   MotionBlock block_reason_{MotionBlock::NONE};
   bool monitor_enabled_, clear_enabled_, abort_enabled_;
   double escalation_delay_;
@@ -1423,6 +1761,7 @@ private:
   rclcpp::Publisher<String>::SharedPtr goal_state_pub_, obstacle_pub_;
   rclcpp::Publisher<UInt8>::SharedPtr nav_state_pub_;
   rclcpp::Publisher<Status>::SharedPtr motion_block_pub_, replan_pub_;
+  rclcpp::Publisher<Cloud>::SharedPtr blockage_cloud_pub_;
   std::string event_session_, event_wait_reason_;
   double event_timeout_{0.0}, event_deviation_distance_{0.0}, event_deviation_confirm_{0.0};
   double event_blockage_confirm_{0.0}, event_blockage_max_wait_{0.0};
@@ -1431,6 +1770,8 @@ private:
   std::optional<std::int64_t> event_wait_revision_;
   Clock::time_point next_event_request_{}, next_motion_report_{};
   MotionBlock event_wait_block_{MotionBlock::NONE};
+  std::optional<Cloud> event_blockage_cloud_;
+  std::optional<Eigen::Vector2d> event_recovery_origin_;
   rclcpp::Service<EventConfig>::SharedPtr event_config_srv_;
   rclcpp::Service<Configure>::SharedPtr configure_srv_;
   rclcpp::Service<ObstaclePolicy>::SharedPtr obstacle_srv_;

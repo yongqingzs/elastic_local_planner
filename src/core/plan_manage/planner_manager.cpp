@@ -127,9 +127,10 @@ bool PlannerManager::reboundReplan(const Vec3 &start, const Vec3 &goal)
   return reboundReplan(start, goal, {});
 }
 
-bool PlannerManager::reboundReplan(const Vec3 &start, const Vec3 &goal, const TrajectoryCheck &check)
+bool PlannerManager::reboundReplan(const Vec3 &start, const Vec3 &goal, const TrajectoryCheck &check,
+                                   DynAStar::Deadline deadline)
 {
-  return replan(start, Vec3::Zero(), Vec3::Zero(), goal, Vec3::Zero(), Vec3::Zero(), nullptr, check);
+  return replan(start, Vec3::Zero(), Vec3::Zero(), goal, Vec3::Zero(), Vec3::Zero(), nullptr, check, deadline);
 }
 
 bool PlannerManager::reboundReplan(const Vec3 &start_position, const Vec3 &start_velocity,
@@ -154,11 +155,13 @@ bool PlannerManager::reboundReplanFromGlobal()
 bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_velocity,
                             const Vec3 &start_acceleration, const Vec3 &goal_position,
                             const Vec3 &goal_velocity, const Vec3 &goal_acceleration,
-                            const GlobalTrajData *seed, const TrajectoryCheck &check)
+                            const GlobalTrajData *seed, const TrajectoryCheck &check,
+                            DynAStar::Deadline deadline)
 {
   const Boundary start{start_position, start_velocity, start_acceleration};
   const Boundary goal{goal_position, goal_velocity, goal_acceleration};
-  if (!start.isFinite() || !goal.isFinite() || map_->getInflateOccupancy(start.position) != 0 ||
+  if (std::chrono::steady_clock::now() >= deadline ||
+      !start.isFinite() || !goal.isFinite() || map_->getInflateOccupancy(start.position) != 0 ||
       map_->getInflateOccupancy(goal.position) != 0 ||
       start.velocity.norm() > parameters_.max_velocity ||
       goal.velocity.norm() > parameters_.max_velocity ||
@@ -171,7 +174,8 @@ bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_veloci
     // endpoints after every adjustment to preserve nonzero derivatives too.
     for (int attempt = 0; attempt < 8; ++attempt)
     {
-      if (!std::isfinite(interval) || !BsplineOptimizer::isCollisionFree(points, *map_))
+      if (std::chrono::steady_clock::now() >= deadline ||
+          !std::isfinite(interval) || !BsplineOptimizer::isCollisionFree(points, *map_))
         return false;
 
       const UniformBspline spline(points, degree, interval);
@@ -201,7 +205,7 @@ bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_veloci
     pinBoundary(seed, interval, start, goal);
 
     Eigen::MatrixXd optimized;
-    optimizer_.initControlPoints(seed);
+    optimizer_.initControlPoints(seed, deadline);
     if (optimizer_.BsplineOptimizeTrajRebound(optimized, interval) && accept(optimized, interval))
       return true;
     return accept(seed, interval);
@@ -236,7 +240,8 @@ bool PlannerManager::replan(const Vec3 &start_position, const Vec3 &start_veloci
   if (fitAndOptimize(samples, interval))
     return true;
 
-  if (search_.search(start.position, goal.position) != AStarResult::Success || distance <= 1e-9)
+  if (search_.search(start.position, goal.position, false, deadline) != AStarResult::Success ||
+      distance <= 1e-9)
     return false;
 
   const auto &path = search_.getPath();

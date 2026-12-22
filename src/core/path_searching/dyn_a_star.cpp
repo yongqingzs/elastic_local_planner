@@ -50,9 +50,11 @@ DynAStar::DynAStar(std::shared_ptr<const LocalGridMap> map, bool search_3d)
 }
 
 AStarResult DynAStar::search(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
-                            bool adjust_occupied_endpoints)
+                            bool adjust_occupied_endpoints, Deadline deadline)
 {
   path_.clear();
+  if (std::chrono::steady_clock::now() >= deadline)
+    return AStarResult::NoPath;
   if (!map_->isInMap(start) || !map_->isInMap(goal))
     return AStarResult::InvalidEndpoints;
 
@@ -109,6 +111,8 @@ AStarResult DynAStar::search(const Eigen::Vector3d &start, const Eigen::Vector3d
 
   while (!open.empty())
   {
+    if (std::chrono::steady_clock::now() >= deadline)
+      return AStarResult::NoPath;
     const QueueEntry current = open.top();
     open.pop();
     if (current.cost != nodes.at(current.index).cost)

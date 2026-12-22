@@ -55,7 +55,8 @@ namespace elastic_local_planner
     BsplineOptimizer(LocalGridMap::Ptr map, const Parameters &parameters, bool search_3d = false);
     static bool isCollisionFree(const Eigen::MatrixXd &points, const LocalGridMap &map);
 
-    std::vector<std::vector<Eigen::Vector3d>> initControlPoints(const Eigen::MatrixXd &init_points);
+    std::vector<std::vector<Eigen::Vector3d>> initControlPoints(
+        const Eigen::MatrixXd &init_points, DynAStar::Deadline deadline = DynAStar::Deadline::max());
     bool BsplineOptimizeTrajRebound(Eigen::MatrixXd &optimal_points, double ts); // must be called after initControlPoints()
     bool BsplineOptimizeTrajRefine(const Eigen::MatrixXd &init_points, double ts, Eigen::MatrixXd &optimal_points);
 
@@ -72,6 +73,7 @@ namespace elastic_local_planner
     } force_stop_type_;
 
     double bspline_interval_{0.0};
+    DynAStar::Deadline deadline_{DynAStar::Deadline::max()};
 
     /* optimization parameters */
     static constexpr int order_ = 3;                    // bspline degree

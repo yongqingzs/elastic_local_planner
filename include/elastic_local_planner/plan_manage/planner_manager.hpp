@@ -27,7 +27,7 @@ public:
   bool reboundReplan(const Eigen::Vector3d &start, const Eigen::Vector3d &goal);
   // Apply the caller's check to every candidate before accepting it.
   bool reboundReplan(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
-                     const TrajectoryCheck &check);
+                     const TrajectoryCheck &check, DynAStar::Deadline deadline = DynAStar::Deadline::max());
   bool reboundReplan(const Eigen::Vector3d &start, const Eigen::Vector3d &start_velocity,
                      const Eigen::Vector3d &start_acceleration, const Eigen::Vector3d &goal,
                      const Eigen::Vector3d &goal_velocity);
@@ -55,7 +55,8 @@ private:
   bool replan(const Eigen::Vector3d &start, const Eigen::Vector3d &start_velocity,
               const Eigen::Vector3d &start_acceleration, const Eigen::Vector3d &goal,
               const Eigen::Vector3d &goal_velocity, const Eigen::Vector3d &goal_acceleration,
-              const GlobalTrajData *seed, const TrajectoryCheck &check = {});
+              const GlobalTrajData *seed, const TrajectoryCheck &check = {},
+              DynAStar::Deadline deadline = DynAStar::Deadline::max());
   void setLocalTrajectory(const Eigen::MatrixXd &control_points, double interval);
 
   LocalGridMap::Ptr map_;

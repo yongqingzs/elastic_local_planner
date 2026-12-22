@@ -43,13 +43,13 @@ void EventPathState::observeLease(const diagnostic_msgs::msg::DiagnosticStatus &
     else if (entry.key == "detour_hold_stamp_ns") detour_stamp = entry.value;
   }
   std::uint64_t incoming_task = 0, incoming_segment = 0;
-  std::int64_t incoming_revision = 0, acknowledgement = 0;
+  std::int64_t incoming_revision = 0, acknowledgement = 0, detour = 0;
   const auto &state = message.message;
   if (!parseInteger(task, incoming_task) || incoming_task == 0 ||
       !parseInteger(segment, incoming_segment) || incoming_segment == 0 || session.empty() ||
       !parseInteger(revision, incoming_revision) ||
       (!blockage_stamp.empty() && !parseInteger(blockage_stamp, acknowledgement)) ||
-      (!detour_stamp.empty() && !parseInteger(detour_stamp, acknowledgement)) ||
+      (!detour_stamp.empty() && !parseInteger(detour_stamp, detour)) ||
       (state != "tracking" && state != "planning" && state != "waiting" && state != "stopped"))
     return;
 
@@ -79,6 +79,7 @@ void EventPathState::observeLease(const diagnostic_msgs::msg::DiagnosticStatus &
   segment_ = incoming_segment;
   session_ = session;
   revision_ = incoming_revision;
+  blockage_stamp_ = acknowledgement;
   tracking_ = state == "tracking" && revision_ > 0;
   stopped_ = state == "stopped";
   received_ = now;

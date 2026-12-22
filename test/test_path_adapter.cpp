@@ -317,6 +317,21 @@ TEST(EventPathState, WaitingStoppingAndNewOwnershipRejectOldRevisions)
   EXPECT_EQ(state.usable(now, 1.0), current);
 }
 
+TEST(EventPathState, BlockageAcknowledgementIsIndependentOfDetourHold)
+{
+  const auto now = EventPathState::Clock::now();
+  EventPathState state;
+  auto message = lease("tracking", "42");
+  message.values.emplace_back().set__key("blockage_stamp_ns").set__value("11");
+  message.values.emplace_back().set__key("detour_hold_stamp_ns").set__value("12");
+  state.observeLease(message, now);
+  EXPECT_EQ(state.blockageStamp(), 11);
+  message.values.back().value = "invalid";
+  message.values[message.values.size() - 2].value = "13";
+  state.observeLease(message, now);
+  EXPECT_EQ(state.blockageStamp(), 11);
+}
+
 }  // namespace
 }  // namespace elastic_local_planner
 

@@ -117,6 +117,8 @@ TEST_F(CorePlanning, RejectedSplineFallsBackAndDoesNotReplaceAcceptedTrajectory)
 
   EXPECT_FALSE(planner.reboundReplan(start, goal, [](const UniformBspline &) { return false; }));
   EXPECT_EQ(planner.localTrajectory().id, initial_id + 1);
+  EXPECT_FALSE(planner.reboundReplan(start, goal, {}, DynAStar::Deadline::min()));
+  EXPECT_EQ(planner.localTrajectory().id, initial_id + 1);
   expectFreePath(planner.sampleLocalPath(0.02));
 }
 

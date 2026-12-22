@@ -30,6 +30,7 @@ public:
   }
   const std::string &session() const { return session_; }
   std::int64_t revision() const { return revision_; }
+  std::int64_t blockageStamp() const { return blockage_stamp_; }
 
 private:
   void acceptPending();
@@ -38,6 +39,7 @@ private:
   std::uint64_t segment_{0};
   std::string session_;
   std::int64_t revision_{0};
+  std::int64_t blockage_stamp_{0};
   bool tracking_{false};
   bool stopped_{false};
   Clock::time_point received_{};

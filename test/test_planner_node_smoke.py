@@ -67,6 +67,7 @@ def generate_test_description():
             '/multi_map_nav/event_plan', '/multi_map_nav/event_path_lease',
             '/local_planner/navigation_state', '/local_planner/goal_state',
             '/local_planner/motion_block_state', '/local_planner/replan_request',
+            '/local_planner/global_blockage',
             '/navigation/obstacle_policy_state', '/intent_safety_guard/stop_request',
             '/local_planner/configure', '/navigation/set_obstacle_policy',
             '/local_planner/enable_event_replanning', '/local_planner/quiesce',
@@ -109,6 +110,8 @@ class TestPlannerNode(unittest.TestCase):
         self.goal_states = []
         self.blocks = []
         self.replans = []
+        self.blockage_clouds = []
+        self.terrain_stamps = deque(maxlen=128)
         self.node.create_subscription(UInt8, '/local_planner/navigation_state',
                                       lambda msg: self.states.append(msg.data), latched)
         self.node.create_subscription(String, '/local_planner/goal_state',
@@ -117,10 +120,13 @@ class TestPlannerNode(unittest.TestCase):
                                       self.blocks.append, 10)
         self.node.create_subscription(DiagnosticStatus, '/local_planner/replan_request',
                                       self.replans.append, 10)
+        self.node.create_subscription(PointCloud2, '/local_planner/global_blockage',
+                                      self.blockage_clouds.append, 5)
         self.sequence = 0
         self.health_mode = 1
         self.allow_motion = True
         self.forward_velocity = 0.0
+        self.forward_offset = 0.0
         self.paths = deque(maxlen=32)
         self.turn_previews = deque(maxlen=32)
         self.goals = deque(maxlen=32)
@@ -146,6 +152,7 @@ class TestPlannerNode(unittest.TestCase):
         self.guard.publish(Bool(data=self.allow_motion))
         self.odom.publish(self.make_odometry(stamp, at_goal))
         if points is not None:
+            self.terrain_stamps.append(stamp.sec * 10**9 + stamp.nanosec)
             self.terrain.publish(self.make_cloud(stamp, points))
 
     def make_odometry(self, stamp, at_goal=False):
@@ -154,7 +161,7 @@ class TestPlannerNode(unittest.TestCase):
         odom.header.frame_id = 'odom'
         odom.child_frame_id = 'horizon'
         odom.pose.pose.position.x = 10.0
-        odom.pose.pose.position.y = 4.0 if at_goal else 0.0
+        odom.pose.pose.position.y = 4.0 if at_goal else self.forward_offset
         odom.pose.pose.orientation.z = math.sqrt(0.5)
         odom.pose.pose.orientation.w = math.sqrt(0.5)
         odom.twist.twist.linear.x = self.forward_velocity
@@ -196,7 +203,8 @@ class TestPlannerNode(unittest.TestCase):
         while time.monotonic() - started < 5.0:
             if time.monotonic() >= next_publish:
                 self.publish_inputs(points, at_goal)
-                self.plan.publish(route)
+                if route is not None:
+                    self.plan.publish(route)
                 if event:
                     self.event_plan.publish(event[0])
                     self.lease.publish(event[1])
@@ -339,7 +347,13 @@ class TestPlannerNode(unittest.TestCase):
 
         terminal_route = self.make_path([(10.0, 0.0), (10.0, 3.0)])
         # The obstacle clears inflation at the goal but intersects the front of the vehicle.
-        self.wait_for_path(obstacle_cluster(3.48, 0.0), terminal_route, stopped, min_delay=0.25)
+        approach = self.wait_for_path(obstacle_cluster(3.48, 0.0), terminal_route,
+                                      lambda path: moving(path) and path.poses[-1].pose.position.x < 2.5)
+        self.assertGreater(approach.poses[-1].pose.position.x, 0.8)
+        self.assert_footprint_clear(approach, 3.48)
+        self.forward_offset = 2.3
+        self.wait_for_path(obstacle_cluster(1.18, 0.0), terminal_route, stopped, min_delay=0.25)
+        self.forward_offset = 0.0
         self.wait_for_path([], route, moving)
 
         event_route = self.make_path([(10.0, 0.0), (9.0, 3.0)])
@@ -365,6 +379,17 @@ class TestPlannerNode(unittest.TestCase):
         while time.monotonic() < deadline:
             rclpy.spin_once(self.node, timeout_sec=0.02)
         self.assertNotIn(empty_path.header.stamp, [preview.stamp for preview in self.turn_previews])
+
+    def test_inputs_retain_only_clear_path_remainder(self):
+        route = self.make_path([(10.0, 0.0), (10.0, 5.0)])
+        initial = self.wait_for_path([], route, lambda path: len(path.poses) > 2, min_delay=0.2)
+        self.assertAlmostEqual(initial.poses[-1].pose.position.x, 3.0, places=4)
+        self.forward_offset = 0.15
+        remainder = self.wait_for_path([], None, lambda path: len(path.poses) > 2 and
+                                       abs(path.poses[-1].pose.position.x - 2.85) < 0.02)
+        self.assertGreater(remainder.header.stamp.sec * 10**9 + remainder.header.stamp.nanosec,
+                           initial.header.stamp.sec * 10**9 + initial.header.stamp.nanosec)
+        self.wait_for_path(obstacle_cluster(0.4, 0.0), None, lambda path: not path.poses)
 
     def call(self, service, name, request):
         client = self.node.create_client(service, name)
@@ -509,27 +534,78 @@ class TestPlannerNode(unittest.TestCase):
                     self.assertEqual(result.reason, rejection_reason)
         self.wait_for_path([], route, stopped, min_delay=0.2)
 
-        def event(revision_route):
+        def event(revision_route, blockage_stamp=0, segment=4):
             stamp = revision_route.header.stamp
             lease = DiagnosticStatus(name='event_replanning', message='tracking')
             lease.values = [KeyValue(key=key, value=value) for key, value in {
-                'task_id': '9', 'segment_id': '4', 'session_id': 'event-contract',
+                'task_id': '9', 'segment_id': str(segment), 'session_id': 'event-contract',
                 'revision': str(stamp.sec * 10**9 + stamp.nanosec),
+                'blockage_stamp_ns': str(blockage_stamp),
             }.items()]
             return revision_route, lease
 
         first_event = event(self.make_path([(10.0, 0.0), (10.0, 4.0)]))
         self.wait_for_path([], route, moving, event=first_event)
-        self.wait_for_path(obstacle_cluster(3.0, 0.0), route,
+        evidence = obstacle_cluster(1.2, 0.0)
+        points = obstacle_cluster(0.2, 0.0) + evidence
+        self.wait_for_path(points, route, stopped, min_delay=0.4, event=first_event)
+        self.assertEqual(len(self.replans), 1)
+        self.assertFalse(self.blockage_clouds)
+        self.wait_for_path([], route, moving, event=first_event)
+        self.wait_for_path(points, route,
                            lambda path: stopped(path) and len(self.replans) > 1,
-                           event=first_event)
+                           min_delay=2.0, event=first_event)
         self.wait_for_path([], route, stopped, min_delay=0.25, event=first_event)
-        next_event = event(self.make_path([(10.0, 0.0), (10.0, 4.0)]))
+        request = {field.key: field.value for field in self.replans[-1].values}
+        observation_stamp = int(request['observation_stamp_ns'])
+        self.assertGreater(observation_stamp, 0)
+        self.assertIn(observation_stamp, self.terrain_stamps)
+        self.assertEqual(self.replans[-1].message, 'blocked')
+        self.assertTrue(self.blockage_clouds)
+        for cloud in self.blockage_clouds:
+            self.assertEqual(cloud.header.stamp.sec * 10**9 + cloud.header.stamp.nanosec,
+                             observation_stamp)
+            self.assertEqual(cloud.header.frame_id, 'horizon')
+            self.assertEqual([field.name for field in cloud.fields],
+                             ['x', 'y', 'z', 'intensity', 'blockage_path_yaw'])
+            for sent, source in zip(struct.iter_unpack('<fffff', cloud.data), evidence, strict=True):
+                for actual, original in zip(sent, (*source, 0.0)):
+                    self.assertAlmostEqual(actual, original, places=5)
+
+        replacement = self.make_path([(10.0, 0.0), (10.0, 4.0)])
+        self.wait_for_path([], route, stopped, min_delay=0.25, event=event(replacement))
+        next_event = event(replacement, observation_stamp)
         self.wait_for_path([], route, moving, event=next_event)
+        self.forward_offset = 0.30
+        self.wait_for_path([], route, lambda path: moving(path) and self.replans[-1].message == 'progress',
+                           event=next_event)
         response = self.call(NavigationTask, '/local_planner/quiesce',
                              NavigationTask.Request(task_id=9))
         self.assertTrue(response.success, response.message)
         self.wait_for_path([], route, stopped, min_delay=0.2, event=next_event)
+
+        self.configure_segment(5, route)
+        fields[1].value.integer_value = 5
+        bounded_wait = Parameter(name='blockage_max_wait_sec', value=ParameterValue(
+            type=ParameterType.PARAMETER_DOUBLE, double_value=2.5))
+        response = self.call(SetParameters, '/local_planner/enable_event_replanning',
+                             SetParameters.Request(parameters=[*fields, blockage_confirm,
+                                                               nonperiodic, bounded_wait]))
+        self.assertTrue(response.results[0].successful, response.results[0].reason)
+        bounded_event = event(self.make_path([(10.0, 0.0), (10.0, 4.0)]), segment=5)
+        self.wait_for_path([], route, moving, event=bounded_event)
+        recovery.clear()
+        self.replans.clear()
+        self.blockage_clouds.clear()
+        start_overlap = obstacle_cluster(0.2, 0.0)
+        self.wait_for_path(start_overlap, route, stopped, min_delay=1.1, event=bounded_event)
+        self.wait_for_path([], route, moving, min_delay=0.3, event=bounded_event)
+        before_second_stop = time.monotonic()
+        self.wait_for_path(start_overlap, route, lambda path: stopped(path) and ('abort', 9) in recovery,
+                           event=bounded_event)
+        self.assertLess(time.monotonic() - before_second_stop, 3.1)
+        self.assertFalse(self.replans)
+        self.assertFalse(self.blockage_clouds)
 
 
 @launch_testing.post_shutdown_test()
