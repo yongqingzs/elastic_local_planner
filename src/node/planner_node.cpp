@@ -1159,6 +1159,70 @@ private:
     return candidate.poses.size() > 1;
   }
 
+  Path planProgressFallback(const Header &header, const Vec3 &goal, double preferred_sign,
+                            Clock::time_point deadline)
+  {
+    Path best;
+    best.header = header;
+    double best_score = -std::numeric_limits<double>::infinity();
+    double best_dist = 0.0, best_angle_deg = 0.0, best_progress = 0.0;
+    const double goal_dist = goal.head<2>().norm();
+    const double goal_angle = std::atan2(goal.y(), goal.x());
+    const double radians_per_degree = std::acos(-1.0) / 180.0;
+    for (const double dist : {2.2, 1.6, 1.1, 0.7})
+    {
+      if (dist >= usable_radius_ || dist > horizon_ || Clock::now() >= deadline)
+        continue;
+      const double segments = std::ceil(dist / path_spacing_);
+      if (segments > 100000)
+        continue;
+      const auto steps = static_cast<std::size_t>(segments);
+      for (const int angle_deg : {0, 15, -15, 30, -30, 45, -45, 60, -60, 75, -75,
+                                  90, -90, 110, -110, 130, -130})
+      {
+        if (Clock::now() >= deadline)
+          break;
+        const double angle = angle_deg * radians_per_degree;
+        const Vec3 end(dist * std::cos(angle), dist * std::sin(angle), 0.0);
+        const double progress = goal_dist - (goal - end).head<2>().norm();
+        if (progress <= 0.15)
+          continue;
+        const double heading_error = angle - goal_angle;
+        const double side_bonus = preferred_sign * std::sin(heading_error) > 0.0 ? 0.15 : 0.0;
+        const double score = progress + 0.20 * std::cos(heading_error) + side_bonus + 0.08 * dist;
+        if (score <= best_score || map_->getInflateOccupancy(end) != 0)
+          continue;
+
+        Path candidate;
+        candidate.header = header;
+        candidate.poses.reserve(steps + 1);
+        const double yaw_z = std::sin(angle / 2.0);
+        const double yaw_w = std::cos(angle / 2.0);
+        for (std::size_t i = 0; i <= steps; ++i)
+        {
+          const Vec3 point = (static_cast<double>(i) / steps) * end;
+          auto &pose = candidate.poses.emplace_back();
+          pose.header = header;
+          pose.pose.position = makePoint(header, point).point;
+          pose.pose.orientation.z = yaw_z;
+          pose.pose.orientation.w = yaw_w;
+        }
+        if (!isSampledPathFree(candidate))
+          continue;
+        best = std::move(candidate);
+        best_score = score;
+        best_dist = dist;
+        best_angle_deg = angle_deg;
+        best_progress = progress;
+      }
+    }
+    if (!best.poses.empty())
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                           "Progress fallback path dist=%.2f m angle=%.1f deg progress=%.2f m",
+                           best_dist, best_angle_deg, best_progress);
+    return best;
+  }
+
   Path remainingPath(const Header &header, const Eigen::Isometry3d &planning_from_world,
                      Clock::time_point tick, const Path::ConstSharedPtr &reference, bool leased,
                      bool terminal) const
@@ -1685,10 +1749,19 @@ private:
       // on each replan even when the next free path turns back toward the route.
       const auto budget = std::chrono::duration<double>(planning_budget_);
       const auto deadline = tick + std::chrono::duration_cast<Clock::duration>(budget);
+      const bool allow_progress_fallback = obstacle_policy_ == Configure::Request::OBSTACLE_AVOID &&
+          goal.head<2>().norm() > 0.4;
+      // Leave time for straight-path checks if the spline search exhausts its share.
+      const auto fallback_budget = std::min(0.10 * budget, std::chrono::duration<double>(0.005));
+      const auto spline_deadline = allow_progress_fallback ?
+          deadline - std::chrono::duration_cast<Clock::duration>(fallback_budget) : deadline;
       const bool allow_short_approach = terminal_approach_fallback_ && !intermediate &&
           distance > std::max(0.8, 2.0 * tolerance);
       auto candidate_deadline = allow_short_approach ?
-          tick + std::chrono::duration_cast<Clock::duration>(0.75 * budget) : deadline;
+          tick + std::chrono::duration_cast<Clock::duration>(0.75 * budget) : spline_deadline;
+      const double preferred_sign = (last_lateral_side_ != 0 && last_lateral_side_time_ &&
+                                     fresh(*last_lateral_side_time_, tick, 2.0)) ?
+          static_cast<double>(last_lateral_side_) : -1.0;
       const auto tryGoal = [&](const Vec3 &candidate_goal, bool pull_out = false) {
         const auto check = [&](const UniformBspline &spline) {
           auto candidate = sampleBodyPath(spline, Eigen::Isometry3d::Identity(), header, path_spacing_);
@@ -1725,9 +1798,6 @@ private:
         // Keep the original forward lookahead and try both sides of the route.
         // A free target cell alone says nothing about the approaching footprint.
         const Vec3 lateral = Vec3(-goal.y(), goal.x(), 0.0).normalized();
-        const double preferred_sign = (last_lateral_side_ != 0 && last_lateral_side_time_ &&
-                                       fresh(*last_lateral_side_time_, tick, 2.0)) ?
-            static_cast<double>(last_lateral_side_) : -1.0;
         const double resolution = map_->getResolution();
         const double offset_step = std::max(2.5 * resolution, 0.20);
         const double usable_radius_squared = usable_radius_ * usable_radius_;
@@ -1749,7 +1819,7 @@ private:
         // When the target footprint is obstructed, approach it in stages.
         // Re-evaluate the true terminal on each cycle and leave room to stop
         // before its occupied cells. Both stages use the same path checks.
-        candidate_deadline = deadline;
+        candidate_deadline = spline_deadline;
         for (const double fraction : {0.65, 0.45})
         {
           const auto prefix = reference.corridor(distance * fraction);
@@ -1764,6 +1834,13 @@ private:
             break;
           }
         }
+      }
+      if (output.poses.empty() && allow_progress_fallback && Clock::now() < deadline)
+      {
+        output = planProgressFallback(header, goal, preferred_sign, deadline);
+        short_approach = !output.poses.empty();
+        if (short_approach)
+          published_goal = positionOf(output.poses.back().pose.position);
       }
     }
     else

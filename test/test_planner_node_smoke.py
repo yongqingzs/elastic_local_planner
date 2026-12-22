@@ -217,12 +217,12 @@ class TestPlannerNode(unittest.TestCase):
                     return path
         self.fail('Timed out waiting for the expected local path')
 
-    def assert_footprint_clear(self, path, obstacle_x):
+    def assert_footprint_clear(self, path, obstacle_x, obstacle_y=0.0):
         for pose in path.poses:
             point = pose.pose.position
             orientation = pose.pose.orientation
             yaw = 2.0 * math.atan2(orientation.z, orientation.w)
-            dx, dy = obstacle_x - point.x, -point.y
+            dx, dy = obstacle_x - point.x, obstacle_y - point.y
             along = dx * math.cos(yaw) + dy * math.sin(yaw)
             across = -dx * math.sin(yaw) + dy * math.cos(yaw)
             self.assertTrue(abs(along) > 0.5 or abs(across) > 0.235, (along, across))
@@ -357,7 +357,13 @@ class TestPlannerNode(unittest.TestCase):
         self.assertGreater(approach.poses[-1].pose.position.x, 0.8)
         self.assert_footprint_clear(approach, 3.48)
         self.forward_offset = 2.3
-        self.wait_for_path(obstacle_cluster(1.18, 0.0), terminal_route, stopped, min_delay=0.25)
+        # This offset obstacle still leaves room for a safe partial approach.
+        partial = self.wait_for_path(obstacle_cluster(1.18, 0.0), terminal_route, moving,
+                                     min_delay=0.25)
+        self.assert_footprint_clear(partial, 1.18)
+        # A solid wall leaves the starting footprint clear and blocks every progress path.
+        wall = [(0.72, 0.08 * i, 0.0, 0.05) for i in range(-16, 17)]
+        self.wait_for_path(wall, terminal_route, stopped, min_delay=0.25)
         self.forward_offset = 0.0
         self.wait_for_path([], route, moving)
 
@@ -395,6 +401,21 @@ class TestPlannerNode(unittest.TestCase):
         # Clear the grazed obstacle so the shared planner node returns to normal forward planning.
         self.wait_for_path([], route, lambda path: len(path.poses) > 2 and
                            abs(path.poses[-1].pose.position.x - 3.0) < 0.05)
+
+    def test_inputs_progress_fallback_around_pillar(self):
+        route = self.make_path([(10.0, 0.0), (10.0, 2.8)])
+        # The pillar occupies the full goal's inflated cell and both short approach goals.
+        pillar = [(1.12 + 0.08 * ix, -0.88 + 0.08 * iy, 0.0, 0.05)
+                  for ix in range(20) for iy in range(16)]
+        path = self.wait_for_path(pillar, route, lambda path: len(path.poses) > 2, min_delay=0.2)
+        endpoint = path.poses[-1].pose.position
+        angle = math.atan2(endpoint.y, endpoint.x)
+        self.assertAlmostEqual(angle, math.pi / 4, places=5)
+        self.assertGreater(2.8 - math.hypot(2.8 - endpoint.x, endpoint.y), 0.15)
+        self.assertLessEqual(math.hypot(endpoint.x, endpoint.y), 2.2 + 1e-6)
+        for x, y, _, _ in pillar:
+            self.assert_footprint_clear(path, x, y)
+        self.wait_for_path([], self.make_path([]), lambda path: not path.poses, min_delay=0.2)
 
     def test_inputs_retain_only_clear_path_remainder(self):
         route = self.make_path([(10.0, 0.0), (10.0, 5.0)])
