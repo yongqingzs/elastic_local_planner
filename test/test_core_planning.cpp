@@ -303,6 +303,18 @@ TEST_F(CorePlanning, FootprintRejectsOutOfBoundsAndInvalidInputs)
   EXPECT_FALSE(map->isFootprintFree(origin, std::numeric_limits<double>::quiet_NaN(), 1.0, 0.47));
 }
 
+TEST_F(CorePlanning, FootprintReportsMostPenetratingVoxel)
+{
+  const Eigen::Vector2d center = Eigen::Vector2d::Zero();
+  EXPECT_FALSE(map->findFootprintObstacle(center, 0.0, 1.0, 0.47).has_value());
+
+  map->insertPointCloud({Vec3(-0.45, 0.05, 0.0), Vec3(0.01, 0.02, 0.0)});
+  const auto hit = map->findFootprintObstacle(center, 0.0, 1.0, 0.47);
+  ASSERT_TRUE(hit.has_value());
+  EXPECT_TRUE(hit->obstacle_point.isApprox(Eigen::Vector2d(0.05, 0.05)));
+  EXPECT_LE(hit->clearance, 0.0);
+}
+
 TEST_F(CorePlanning, RaycastClearsOldHitsAndPreservesCurrentEndpoints)
 {
   struct PointXYZ { float x, y, z; };

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <iterator>
@@ -79,6 +80,16 @@ struct OdometrySample
   std::string child_frame;
   Vec3 linear_velocity;
   Vec3 angular_velocity;
+};
+
+struct MotionBlockInfo
+{
+  bool blocked = false;
+  bool stationary_only = false;
+  int sweep_step = -1;
+  Eigen::Vector2d velocity = Eigen::Vector2d::Zero();
+  double yaw_rate = 0.0;
+  std::optional<FootprintHit> hit;
 };
 
 constexpr double obstacle_cell_size = 0.05;
@@ -1215,20 +1226,25 @@ private:
     return remaining;
   }
 
-  bool isCurrentMotionFree(const OdometrySample &odom,
-                           const Eigen::Isometry3d &planning_from_world) const
+  MotionBlockInfo evaluateCurrentMotion(const OdometrySample &odom,
+                                        const Eigen::Isometry3d &planning_from_world) const
   {
+    MotionBlockInfo info;
     const Eigen::Matrix3d planning_from_body =
         planning_from_world.linear() * odom.world_from_body.linear();
-    const Eigen::Vector2d velocity = (planning_from_body * odom.linear_velocity).head<2>();
-    const double yaw_rate = (planning_from_body * odom.angular_velocity).z();
+    info.velocity = (planning_from_body * odom.linear_velocity).head<2>();
+    info.yaw_rate = (planning_from_body * odom.angular_velocity).z();
     // Allow for the next planning cycle and for a stop to take effect.
     const double duration = 2.0 * replan_period_;
-    const double travel = velocity.norm() * duration;
-    const double turn = yaw_rate * duration;
+    const double speed = info.velocity.norm();
+    const double travel = speed * duration;
+    const double turn = info.yaw_rate * duration;
     if (!std::isfinite(travel) || travel >= usable_radius_ || !std::isfinite(turn) ||
         std::abs(turn) > std::acos(-1.0))
-      return false;
+    {
+      info.blocked = true;
+      return info;
+    }
 
     const double corner_travel =
         travel + 0.5 * std::hypot(footprint_length_, footprint_width_) * std::abs(turn);
@@ -1237,13 +1253,20 @@ private:
     for (std::size_t i = 0; i <= steps; ++i)
     {
       const double time = duration * static_cast<double>(i) / steps;
-      const double half_turn = yaw_rate * time * 0.5;
+      const double half_turn = info.yaw_rate * time * 0.5;
       const double scale = std::abs(half_turn) < 1e-8 ? 1.0 : std::sin(half_turn) / half_turn;
-      const Eigen::Vector2d center = Eigen::Rotation2Dd(half_turn) * (time * scale * velocity);
-      if (!map_->isFootprintFree(center, 2.0 * half_turn, footprint_length_, footprint_width_))
-        return false;
+      const Eigen::Vector2d center = Eigen::Rotation2Dd(half_turn) * (time * scale * info.velocity);
+      const double yaw = 2.0 * half_turn;
+      if (!map_->isFootprintFree(center, yaw, footprint_length_, footprint_width_))
+      {
+        info.blocked = true;
+        info.sweep_step = static_cast<int>(i);
+        info.hit = map_->findFootprintObstacle(center, yaw, footprint_length_, footprint_width_);
+        info.stationary_only = info.hit && i == 0 && speed < 0.05 && std::abs(info.yaw_rate) < 0.1;
+        return info;
+      }
     }
-    return true;
+    return info;
   }
 
   Path followReference(const Header &header, const ReferencePath &reference,
@@ -1519,7 +1542,7 @@ private:
     }
     map_->reset();
     map_->insertPointCloud(occupied);
-    const bool current_motion_free = isCurrentMotionFree(odom, planning_from_world);
+    auto motion = evaluateCurrentMotion(odom, planning_from_world);
     const auto dynamic_occupied = addDynamicObstacleMargin(obstacles, world_from_planning);
     map_->insertPointCloud(dynamic_occupied);
 
@@ -1548,7 +1571,7 @@ private:
         stop_reason = "reference_path_unusable";
     }
     else if (const bool start_occupied = map_->getInflateOccupancy(Vec3::Zero()) != 0;
-             !start_occupied && current_motion_free)
+             !start_occupied && !motion.blocked)
     {
       const bool sharply_off_heading = goal.x() < 0.0 || std::abs(std::atan2(goal.y(), goal.x())) > 1.2;
       // Avoid asking the follower to start reversing into a nearby rear wall.
@@ -1660,7 +1683,27 @@ private:
       }
     }
     else
+    {
       stop_reason = start_occupied ? "start_occupied" : "current_motion_blocked";
+      if (start_occupied)
+      {
+        motion.sweep_step = 0;
+        motion.hit = map_->findFootprintObstacle(Eigen::Vector2d::Zero(), 0.0,
+                                                 footprint_length_, footprint_width_);
+        motion.stationary_only = motion.hit && motion.velocity.norm() < 0.05 &&
+            std::abs(motion.yaw_rate) < 0.1;
+      }
+      char hit_description[128] = "hit=oob_or_invalid";
+      if (motion.hit)
+        std::snprintf(hit_description, sizeof(hit_description), "hit=(%.3f,%.3f) clearance=%.3f m",
+                      motion.hit->obstacle_point.x(), motion.hit->obstacle_point.y(),
+                      motion.hit->clearance);
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                           "Footprint blockage reason=%s stationary_only=%s step=%d "
+                           "vel=(%.3f,%.3f) wz=%.3f %s",
+                           stop_reason, motion.stationary_only ? "true" : "false", motion.sweep_step,
+                           motion.velocity.x(), motion.velocity.y(), motion.yaw_rate, hit_description);
+    }
 
     auto world_header = header;
     world_header.frame_id = odom.world_frame;

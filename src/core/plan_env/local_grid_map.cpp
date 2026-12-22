@@ -299,9 +299,25 @@ bool LocalGridMap::isSegmentFree(const Eigen::Vector3d &start, const Eigen::Vect
 bool LocalGridMap::isFootprintFree(const Eigen::Vector2d &center, double yaw,
                                   double length, double width) const
 {
+  bool valid;
+  const auto hit = findFootprintObstacle(center, yaw, length, width, valid);
+  return valid && !hit.has_value();
+}
+
+std::optional<FootprintHit> LocalGridMap::findFootprintObstacle(
+    const Eigen::Vector2d &center, double yaw, double length, double width) const
+{
+  bool valid;
+  return findFootprintObstacle(center, yaw, length, width, valid);
+}
+
+std::optional<FootprintHit> LocalGridMap::findFootprintObstacle(
+    const Eigen::Vector2d &center, double yaw, double length, double width, bool &valid) const
+{
+  valid = false;
   if (!center.allFinite() || !std::isfinite(yaw) ||
       !std::isfinite(length) || length <= 0 || !std::isfinite(width) || width <= 0)
-    return false;
+    return std::nullopt;
 
   const Eigen::Vector2d u(std::cos(yaw), std::sin(yaw));
   const Eigen::Vector2d v(-u.y(), u.x());
@@ -311,30 +327,42 @@ bool LocalGridMap::isFootprintFree(const Eigen::Vector2d &center, double yaw,
   const Eigen::Vector3d lower_ground(lower.x(), lower.y(), 0.0);
   const Eigen::Vector3d upper_ground(upper.x(), upper.y(), 0.0);
   if (!isInMap(lower_ground) || !isInMap(upper_ground))
-    return false;
+    return std::nullopt;
+  valid = true;
   if (occupied_.empty())
-    return true;
+    return std::nullopt;
 
   const double resolution = getResolution();
   const Eigen::Vector3i first = positionToIndex(lower_ground);
   const Eigen::Vector3i last = positionToIndex(upper_ground);
+  const Eigen::Vector2d voxel_half = Eigen::Vector2d::Constant(resolution / 2);
+  const Eigen::Vector2d map_axis_limit = extent + voxel_half;
+  const double u_limit = length / 2 + voxel_half.dot(u.cwiseAbs());
+  const double v_limit = width / 2 + voxel_half.dot(v.cwiseAbs());
+  std::optional<FootprintHit> hit;
   // Include neighbors at grid boundaries so touching a voxel counts as collision.
   for (int x = std::max(0, first.x() - 1); x <= std::min(last.x() + 1, dimensions_.x() - 1); ++x)
     for (int y = std::max(0, first.y() - 1); y <= std::min(last.y() + 1, dimensions_.y() - 1); ++y)
     {
-      if (!occupied_.count(address({x, y, first.z()})))
+      const Eigen::Vector3i index(x, y, first.z());
+      if (!occupied_.count(address(index)))
         continue;
 
       const Eigen::Vector2d voxel_lower =
           parameters_.min_bound.head<2>() + resolution * Eigen::Vector2d(x, y);
-      const Eigen::Vector2d voxel_half = Eigen::Vector2d::Constant(resolution / 2);
       const Eigen::Vector2d delta = voxel_lower + voxel_half - center;
-      if ((delta.cwiseAbs().array() <= (extent + voxel_half).array()).all() &&
-          std::abs(delta.dot(u)) <= length / 2 + voxel_half.dot(u.cwiseAbs()) &&
-          std::abs(delta.dot(v)) <= width / 2 + voxel_half.dot(v.cwiseAbs()))
-        return false;
+      const double u_projection = std::abs(delta.dot(u));
+      const double v_projection = std::abs(delta.dot(v));
+      if ((delta.cwiseAbs().array() <= map_axis_limit.array()).all() &&
+          u_projection <= u_limit && v_projection <= v_limit)
+      {
+        const double clearance = std::max({(delta.cwiseAbs() - map_axis_limit).maxCoeff(),
+                                           u_projection - u_limit, v_projection - v_limit});
+        if (!hit || clearance < hit->clearance)
+          hit = FootprintHit{indexToPosition(index).head<2>(), clearance};
+      }
     }
-  return true;
+  return hit;
 }
 
 } // namespace elastic_local_planner

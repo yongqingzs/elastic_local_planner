@@ -24,6 +24,12 @@ struct GridMapParameters
   double robot_max_height{0.35};
 };
 
+struct FootprintHit
+{
+  Eigen::Vector2d obstacle_point;
+  double clearance;
+};
+
 class LocalGridMap
 {
 public:
@@ -74,6 +80,9 @@ public:
   bool isSegmentFree(const Eigen::Vector3d &start, const Eigen::Vector3d &end) const;
   // Check an oriented rectangle against raw occupancy in the layer containing z = 0.
   bool isFootprintFree(const Eigen::Vector2d &center, double yaw, double length, double width) const;
+  // Return the deepest overlap, or an empty result for a clear or invalid footprint.
+  std::optional<FootprintHit> findFootprintObstacle(const Eigen::Vector2d &center, double yaw,
+                                                   double length, double width) const;
 
 private:
   static Eigen::Vector3d pointPosition(const Eigen::Vector3d &point) { return point; }
@@ -88,6 +97,8 @@ private:
   Eigen::Vector3i indexFromAddress(std::size_t cell) const;
   void setOccupied(const Eigen::Vector3i &index, bool occupied);
   bool isSegmentFree(const Eigen::Vector3d &start, const Eigen::Vector3d &end, int depth) const;
+  std::optional<FootprintHit> findFootprintObstacle(const Eigen::Vector2d &center, double yaw,
+                                                   double length, double width, bool &valid) const;
 
   GridMapParameters parameters_;
   Eigen::Vector3i dimensions_;
