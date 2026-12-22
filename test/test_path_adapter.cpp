@@ -246,6 +246,43 @@ TEST(PathAdapter, SamplesUniformDistancesAndBodyTangentYaw)
   EXPECT_TRUE(sampleBodyPath(UniformBspline{}, body, header, 0.2).poses.empty());
 }
 
+TEST(PathAdapter, AcceptsForwardPathsWithModerateDetours)
+{
+  const Vec3 goal(3.0, 0.0, 0.0);
+  EXPECT_TRUE(isReasonableGoalPath(makePath({Vec3::Zero(), {1.5, 0, 0}, goal}), goal));
+  EXPECT_TRUE(isReasonableGoalPath(
+      makePath({Vec3::Zero(), {0.8, 0.6, 0}, {1.8, 0.9, 0}, goal}), goal));
+
+  const Vec3 close_goal(1.0, 0.0, 0.0);
+  EXPECT_TRUE(isReasonableGoalPath(
+      makePath({Vec3::Zero(), {-0.25, 0.1, 0}, {0.1, 0.2, 0}, close_goal}), close_goal));
+}
+
+TEST(PathAdapter, RejectsLongDetoursWithoutRearSetbacks)
+{
+  const Vec3 goal(3.0, 0.0, 0.0);
+  EXPECT_FALSE(isReasonableGoalPath(makePath({Vec3::Zero(), {1.5, 2.1, 0}, goal}), goal));
+
+  const Vec3 loop_goal(2.9, 0.0, 0.0);
+  // This detour covers about 6.8 m while staying ahead of the robot.
+  EXPECT_FALSE(isReasonableGoalPath(
+      makePath({Vec3::Zero(), {0.6, 2.1, 0}, {1.8, 2.1, 0}, {2.4, -0.55, 0}, loop_goal}),
+      loop_goal));
+}
+
+TEST(PathAdapter, RejectsLargeRearSetbackWithinLengthLimit)
+{
+  const Vec3 goal(3.0, 0.0, 0.0);
+  EXPECT_FALSE(isReasonableGoalPath(makePath({Vec3::Zero(), {-0.8, 0, 0}, goal}), goal));
+}
+
+TEST(PathAdapter, AcceptsTurnaroundForGoalBehindRobot)
+{
+  const Vec3 goal(-2.8, 0.6, 0.0);
+  EXPECT_TRUE(isReasonableGoalPath(
+      makePath({Vec3::Zero(), {0.4, 0.4, 0}, {-0.7, 1.0, 0}, goal}), goal));
+}
+
 Status lease(std::string state, std::string revision, std::string session = "session-a",
              std::string segment = "3")
 {

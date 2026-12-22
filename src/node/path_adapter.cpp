@@ -421,4 +421,31 @@ nav_msgs::msg::Path sampleBodyPath(const UniformBspline &spline,
   return path;
 }
 
+bool isReasonableGoalPath(const nav_msgs::msg::Path &path, const Vec3 &goal)
+{
+  const double distance = goal.head<2>().norm();
+  if (path.poses.size() < 2 || !std::isfinite(distance))
+    return false;
+
+  // Keep a fixed detour allowance for short goals and scale it over longer lookaheads.
+  const double max_length = std::max(1.65 * distance, distance + 0.8);
+  const bool goal_ahead = goal.x() > 0.3 && std::abs(std::atan2(goal.y(), goal.x())) < 1.2;
+  // Leave room for a short setback when steering around a nearby obstacle.
+  const double max_setback = std::max(0.35, 0.25 * distance);
+  Eigen::Vector2d previous = Eigen::Vector2d::Zero();
+  double length = 0.0;
+  for (const auto &pose : path.poses)
+  {
+    const auto &position = pose.pose.position;
+    const Eigen::Vector2d point(position.x, position.y);
+    if (!point.allFinite() || (goal_ahead && point.x() < -max_setback))
+      return false;
+    length += (point - previous).norm();
+    if (length > max_length)
+      return false;
+    previous = point;
+  }
+  return true;
+}
+
 }  // namespace elastic_local_planner

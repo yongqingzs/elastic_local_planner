@@ -1520,13 +1520,6 @@ private:
           map_->setSoftCost({point.position.x(), point.position.y(), 0.0}, cost);
         }
       }
-      const auto check = [&](const UniformBspline &spline) {
-        auto candidate = sampleBodyPath(spline, Eigen::Isometry3d::Identity(), header, path_spacing_);
-        if (!isSampledPathFree(candidate))
-          return false;
-        output = std::move(candidate);
-        return true;
-      };
       // The follower uses path geometry and manages velocity itself. Pinning
       // the measured velocity here can keep steering in the previous direction
       // on each replan even when the next free path turns back toward the route.
@@ -1536,18 +1529,26 @@ private:
           distance > std::max(0.8, 2.0 * tolerance);
       auto candidate_deadline = allow_short_approach ?
           tick + std::chrono::duration_cast<Clock::duration>(0.75 * budget) : deadline;
-      const auto tryGoal = [&](const Vec3 &candidate) {
-        if (!planner_->reboundReplan(Vec3::Zero(), candidate, check, candidate_deadline))
+      const auto tryGoal = [&](const Vec3 &candidate_goal, bool pull_out = false) {
+        const auto check = [&](const UniformBspline &spline) {
+          auto candidate = sampleBodyPath(spline, Eigen::Isometry3d::Identity(), header, path_spacing_);
+          if ((!pull_out && !isReasonableGoalPath(candidate, candidate_goal)) ||
+              !isSampledPathFree(candidate))
+            return false;
+          output = std::move(candidate);
+          return true;
+        };
+        if (!planner_->reboundReplan(Vec3::Zero(), candidate_goal, check, candidate_deadline))
           return false;
-        published_goal = candidate;
+        published_goal = candidate_goal;
         return true;
       };
       if (output.poses.empty() && rear_obstacle)
       {
         const double bias = std::copysign(0.2, goal.y());
         for (const double forward : {0.8, 0.6, 0.45})
-          if (tryGoal({forward, 0.0, 0.0}) || tryGoal({forward, bias, 0.0}) ||
-              tryGoal({forward, -bias, 0.0}))
+          if (tryGoal({forward, 0.0, 0.0}, true) || tryGoal({forward, bias, 0.0}, true) ||
+              tryGoal({forward, -bias, 0.0}, true))
             break;
       }
       if (output.poses.empty() && !tryGoal(goal) && intermediate)
