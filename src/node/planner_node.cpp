@@ -1811,8 +1811,11 @@ private:
               map_->isFootprintFree(candidate.head<2>(), yaw, footprint_length_, footprint_width_) &&
               Clock::now() < candidate_deadline && tryGoal(candidate);
         };
-        for (double offset = offset_step; offset < max_offset && Clock::now() < candidate_deadline;
-            offset += offset_step)
+        constexpr int kMaxLateralOffsets = 6;
+        double offset = offset_step;
+        for (int offset_index = 0;
+             offset_index < kMaxLateralOffsets && offset < max_offset && Clock::now() < candidate_deadline;
+             ++offset_index, offset += offset_step)
           if (tryLateralGoal(goal + preferred_sign * offset * lateral) ||
               tryLateralGoal(goal - preferred_sign * offset * lateral))
             break;
