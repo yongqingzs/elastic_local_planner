@@ -1172,7 +1172,7 @@ private:
     const double goal_dist = goal.head<2>().norm();
     const double goal_angle = std::atan2(goal.y(), goal.x());
     const double radians_per_degree = std::acos(-1.0) / 180.0;
-    for (const double dist : {2.2, 1.6, 1.1, 0.7})
+    for (const double dist : {1.1, 0.7})
     {
       if (dist >= usable_radius_ || dist > horizon_ || Clock::now() >= deadline)
         continue;
@@ -1920,9 +1920,9 @@ private:
         retainRemainingPath();
       if (output.poses.empty() && allow_progress_fallback && Clock::now() < deadline)
       {
-        output = planProgressFallback(header, goal, preferred_sign, deadline);
+        output = planTopologicalFallback(header, goal, deadline);
         if (output.poses.empty() && Clock::now() < deadline)
-          output = planTopologicalFallback(header, goal, deadline);
+          output = planProgressFallback(header, goal, preferred_sign, deadline);
         short_approach = !output.poses.empty();
         if (short_approach)
           published_goal = positionOf(output.poses.back().pose.position);
