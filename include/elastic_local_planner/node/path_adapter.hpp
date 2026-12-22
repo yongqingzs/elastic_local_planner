@@ -17,6 +17,7 @@
 namespace elastic_local_planner
 {
 
+bool sameGlobalFrame(const std::string &frame, const std::string &world_frame);
 std::optional<Eigen::Isometry3d> worldFromBody(const geometry_msgs::msg::Pose &pose);
 // Same origin as the body, with roll and pitch removed for ground planning.
 Eigen::Isometry3d worldFromLevelBody(const Eigen::Isometry3d &world_from_body);

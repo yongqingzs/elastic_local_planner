@@ -114,6 +114,37 @@ TEST(PathAdapter, CropsSoftCostsByTraversabilityHeightAndRadius)
   EXPECT_TRUE(cropSoftCostPoints(points, local, filter).empty());
 }
 
+TEST(PathAdapter, AcceptsIdentityAlignedGlobalFrames)
+{
+  ReferencePath reference;
+  auto path = makePath({{0, 0, 0}, {1, 0, 0}});
+  for (const auto &[frame, world_frame] : {std::pair{"map", "world"},
+                                         std::pair{"world", "map"},
+                                         std::pair{"odom", "world"}})
+  {
+    SCOPED_TRACE(frame);
+    path.header.frame_id = frame;
+    path.poses.back().header.frame_id = frame;
+    EXPECT_TRUE(sameGlobalFrame(frame, world_frame));
+    EXPECT_TRUE(reference.update(path, world_frame));
+  }
+
+  for (const char *frame : {"other", "body", "horizon"})
+  {
+    SCOPED_TRACE(frame);
+    EXPECT_FALSE(sameGlobalFrame(frame, "world"));
+    path.header.frame_id = frame;
+    path.poses.back().header.frame_id = "world";
+    EXPECT_FALSE(reference.update(path, "world"));
+    path.header.frame_id = "world";
+    path.poses.back().header.frame_id = frame;
+    EXPECT_FALSE(reference.update(path, "world"));
+  }
+  EXPECT_TRUE(sameGlobalFrame("", "world"));
+  EXPECT_TRUE(sameGlobalFrame("other", "other"));
+  EXPECT_FALSE(sameGlobalFrame("world", "other"));
+}
+
 TEST(PathAdapter, ProjectsOnSegmentsAndKeepsForwardProgress)
 {
   ReferencePath reference;

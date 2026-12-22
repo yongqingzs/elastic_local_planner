@@ -1073,7 +1073,13 @@ private:
     auto &reference = leased_path ? event_reference_ : global_reference_;
     if (active_path != adapted_path_)
     {
-      reference.update(active_path ? *active_path : Path{}, odom.world_frame);
+      if (!reference.update(active_path ? *active_path : Path{}, odom.world_frame) &&
+          active_path && !active_path->poses.empty())
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                            "Rejected path with frame_id '%s' in odometry world frame '%s'",
+                            active_path->header.frame_id.c_str(), odom.world_frame.c_str());
+      }
       adapted_path_ = active_path;
     }
     const double tolerance = configured_ ? config_.terminal_xy_tolerance : goal_tolerance_;
@@ -1086,16 +1092,21 @@ private:
       return output;
     }
     auto terminal = active_path->poses.back();
-    if (configured_ && config_.terminal_pose.header.frame_id == odom.world_frame)
+    if (configured_ && !config_.terminal_pose.header.frame_id.empty() &&
+        sameGlobalFrame(config_.terminal_pose.header.frame_id, odom.world_frame))
       terminal = config_.terminal_pose;
-    if (terminal.header.frame_id.empty())
-      terminal.header.frame_id = odom.world_frame;
     const auto terminal_transform = worldFromBody(terminal.pose);
-    if (terminal.header.frame_id != odom.world_frame || !terminal_transform)
+    if (!sameGlobalFrame(terminal.header.frame_id, odom.world_frame) || !terminal_transform)
     {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                          "Rejected terminal pose with frame_id '%s' in odometry world frame '%s' (%s)",
+                          terminal.header.frame_id.c_str(), odom.world_frame.c_str(),
+                          terminal_transform ? "incompatible frame" : "invalid pose transform");
       resetBlockage();
       return output;
     }
+    if (terminal.header.frame_id != odom.world_frame)
+      terminal.header.frame_id = odom.world_frame;
     if (state_ != NavigationState::SUCCEEDED)
       setState(NavigationState::RUNNING);
     auto follower_goal = terminal;

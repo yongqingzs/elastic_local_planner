@@ -42,6 +42,15 @@ double readFloat(const uint8_t *source, unsigned size, bool swap_bytes)
 }
 }  // namespace
 
+bool sameGlobalFrame(const std::string &frame, const std::string &world_frame)
+{
+  // This navigation stack uses identity-aligned map, odom, and world frames.
+  const auto is_global = [](std::string_view id) {
+    return id == "map" || id == "odom" || id == "world";
+  };
+  return frame.empty() || frame == world_frame || (is_global(frame) && is_global(world_frame));
+}
+
 std::optional<Eigen::Isometry3d> worldFromBody(const geometry_msgs::msg::Pose &pose)
 {
   const auto &q = pose.orientation;
@@ -212,7 +221,7 @@ bool ReferencePath::update(const nav_msgs::msg::Path &path, const std::string &w
 {
   std::vector<Vec3> points;
   std::vector<double> arcs;
-  bool valid = path.header.frame_id.empty() || path.header.frame_id == world_frame;
+  bool valid = sameGlobalFrame(path.header.frame_id, world_frame);
   if (valid)
   {
     points.reserve(path.poses.size());
@@ -220,8 +229,7 @@ bool ReferencePath::update(const nav_msgs::msg::Path &path, const std::string &w
     for (const auto &pose : path.poses)
     {
       const Vec3 position = positionOf(pose.pose.position);
-      if (!position.allFinite() ||
-          (!pose.header.frame_id.empty() && pose.header.frame_id != world_frame))
+      if (!position.allFinite() || !sameGlobalFrame(pose.header.frame_id, world_frame))
       {
         valid = false;
         break;
