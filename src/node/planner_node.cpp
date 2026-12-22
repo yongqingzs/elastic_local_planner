@@ -256,6 +256,9 @@ public:
 
     PlanParameters plan;
     plan.traversability_cost_weight = traversability_cost_weight_;
+    plan.footprint_length = footprint_length_;
+    plan.footprint_width = footprint_width_;
+    plan.footprint_clearance = 0.08;
     plan.max_velocity = positiveParameter("max_velocity", 1.0);
     plan.max_acceleration = positiveParameter("max_acceleration", 2.0);
     plan.control_point_spacing = positiveParameter("control_point_spacing", 0.25);

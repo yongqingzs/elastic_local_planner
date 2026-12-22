@@ -89,7 +89,8 @@ PlannerManager::PlannerManager(LocalGridMap::Ptr map, const PlanParameters &para
 : map_(std::move(map)), parameters_(parameters),
   optimizer_(map_, {1.0, 1.0, 0.1, 1.0, 0.2, parameters.max_velocity,
                     parameters.max_acceleration, parameters.optimization_iterations,
-                    parameters.traversability_cost_weight},
+                    parameters.traversability_cost_weight, parameters_.footprint_length,
+                    parameters_.footprint_width, parameters_.footprint_clearance},
              parameters.search_3d),
   search_(map_, parameters.search_3d)
 {

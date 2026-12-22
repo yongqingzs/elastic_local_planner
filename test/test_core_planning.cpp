@@ -190,6 +190,59 @@ TEST_F(CorePlanning, TraversabilityCostBendsFreePathAwayFromTerrain)
   }
 }
 
+TEST(BsplineFootprintClearance, ReboundPushesPathAwayFromRotatedFootprintCorner)
+{
+  GridMapParameters grid;
+  grid.min_bound = {-2.0025, -2.0025, -0.0025};
+  grid.max_bound = {2.0025, 2.0025, 0.0025};
+  grid.resolution = 0.005;
+  grid.robot_radius = 0.22;
+  auto map = std::make_shared<LocalGridMap>(grid);
+  // The obstacle clips the rotated footprint corner while leaving the inflated centerline free.
+  const Vec3 corner_obstacle(0.18, 0.515, 0.0);
+  map->insertPointCloud({corner_obstacle});
+
+  Eigen::MatrixXd seed(3, 13);
+  for (int i = 0; i < seed.cols(); ++i)
+  {
+    const double xy = 0.2 * (i - seed.cols() / 2);
+    seed.col(i) = Vec3(xy, xy, 0.0);
+  }
+
+  BsplineOptimizer::Parameters parameters;
+  BsplineOptimizer baseline(map, parameters);
+  EXPECT_TRUE(baseline.initControlPoints(seed).empty());
+  Eigen::MatrixXd straight;
+  ASSERT_TRUE(baseline.BsplineOptimizeTrajRebound(straight, 1.0));
+  EXPECT_TRUE(straight.isApprox(seed, 1e-9));
+
+  parameters.footprint_length = 1.0;
+  parameters.footprint_width = 0.47;
+  parameters.footprint_clearance = 0.08;
+  const double midpoint_time = (seed.cols() - 3) / 2.0;
+  const double yaw = std::atan2(1.0, 1.0);
+  const UniformBspline straight_path(straight, 3, 1.0);
+  const Vec3 straight_midpoint = straight_path.evaluateDeBoorT(midpoint_time);
+  EXPECT_TRUE(map->isFootprintFree(straight_midpoint.head<2>(), 0.0,
+                                  parameters.footprint_length + 2.0 * parameters.footprint_clearance,
+                                  parameters.footprint_width + 2.0 * parameters.footprint_clearance));
+  EXPECT_FALSE(map->isFootprintFree(straight_midpoint.head<2>(), yaw,
+                                    parameters.footprint_length, parameters.footprint_width));
+
+  BsplineOptimizer footprint_aware(map, parameters);
+  EXPECT_TRUE(footprint_aware.initControlPoints(seed).empty());
+  Eigen::MatrixXd adjusted;
+  ASSERT_TRUE(footprint_aware.BsplineOptimizeTrajRebound(adjusted, 1.0));
+  const UniformBspline adjusted_path(adjusted, 3, 1.0);
+  const Vec3 adjusted_midpoint = adjusted_path.evaluateDeBoorT(midpoint_time);
+  const Vec3 adjusted_velocity = adjusted_path.getDerivative().evaluateDeBoorT(midpoint_time);
+  EXPECT_GT((adjusted_midpoint - corner_obstacle).norm(),
+            (straight_midpoint - corner_obstacle).norm() + 0.005);
+  EXPECT_TRUE(map->isFootprintFree(adjusted_midpoint.head<2>(),
+                                   std::atan2(adjusted_velocity.y(), adjusted_velocity.x()),
+                                   parameters.footprint_length, parameters.footprint_width));
+}
+
 TEST_F(CorePlanning, FreshGlobalSeedProducesAFreeLocalPath)
 {
   PlannerManager planner(map);

@@ -76,7 +76,10 @@ namespace elastic_local_planner
     lambda3_(p.feasibility_weight), lambda4_(p.fitness_weight),
     lambda_cost_(p.traversability_cost_weight), dist0_(p.clearance),
     max_vel_(p.max_velocity), max_acc_(p.max_acceleration), search_3d_(search_3d),
-    max_iterations_(p.max_iterations)
+    max_iterations_(p.max_iterations), footprint_length_(p.footprint_length),
+    footprint_width_(p.footprint_width), footprint_clearance_(p.footprint_clearance),
+    footprint_cost_enabled_(!search_3d_ && footprint_length_ > 0.0 &&
+                            footprint_width_ > 0.0 && footprint_clearance_ > 0.0)
   {
     if (!std::isfinite(lambda_cost_) || lambda_cost_ < 0.0)
       throw std::invalid_argument("Traversability cost weight must be finite and non-negative");
@@ -243,6 +246,50 @@ namespace elastic_local_planner
           cost += a * dist_err * dist_err + b * dist_err + c;
           gradient.col(i) += -(2.0 * a * dist_err + b) * dist_grad;
         }
+      }
+    }
+    calcFootprintClearanceCost(q, cost, gradient);
+  }
+
+  void BsplineOptimizer::calcFootprintClearanceCost(const Eigen::MatrixXd &q, double &cost,
+                                                    Eigen::MatrixXd &gradient)
+  {
+    if (!footprint_cost_enabled_)
+      return;
+
+    const double demarcation = footprint_clearance_;
+    const double a = 3.0 * demarcation;
+    const double b = -a * demarcation;
+    const double c = demarcation * demarcation * demarcation;
+    const double padded_length = footprint_length_ + 2.0 * footprint_clearance_;
+    const double padded_width = footprint_width_ + 2.0 * footprint_clearance_;
+    const int end_idx = q.cols() - order_;
+    for (int i = order_; i < end_idx; ++i)
+    {
+      const Eigen::Vector2d tangent = (q.col(i + 1) - q.col(i - 1)).head<2>();
+      if (tangent.squaredNorm() < 1e-8)
+        continue;
+      const double yaw = std::atan2(tangent.y(), tangent.x());
+      const Eigen::Vector2d center = q.col(i).head<2>();
+      const auto hit = grid_map_->findFootprintObstacle(center, yaw, padded_length, padded_width);
+      if (!hit || hit->clearance >= 0.0)
+        continue;
+
+      const double dist_err = -hit->clearance;
+      Eigen::Vector2d dir = center - hit->obstacle_point;
+      if (dir.squaredNorm() < 1e-12)
+        continue;
+      dir.normalize();
+
+      if (dist_err < demarcation)
+      {
+        cost += dist_err * dist_err * dist_err;
+        gradient.col(i).head<2>() -= (3.0 * dist_err * dist_err) * dir;
+      }
+      else
+      {
+        cost += a * dist_err * dist_err + b * dist_err + c;
+        gradient.col(i).head<2>() -= (2.0 * a * dist_err + b) * dir;
       }
     }
   }

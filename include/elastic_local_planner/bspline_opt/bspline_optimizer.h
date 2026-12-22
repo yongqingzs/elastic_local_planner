@@ -50,6 +50,9 @@ namespace elastic_local_planner
       double max_acceleration{2.0};
       int max_iterations{200};
       double traversability_cost_weight{0.0};
+      double footprint_length{0.0};
+      double footprint_width{0.0};
+      double footprint_clearance{0.08};
     };
 
     BsplineOptimizer(LocalGridMap::Ptr map, const Parameters &parameters, bool search_3d = false);
@@ -87,6 +90,10 @@ namespace elastic_local_planner
     double max_vel_, max_acc_; // dynamic limits
     bool search_3d_;
     int max_iterations_;
+    double footprint_length_;
+    double footprint_width_;
+    double footprint_clearance_;
+    bool footprint_cost_enabled_;
 
     int variable_num_;              // optimization variables
     int iter_num_;                  // iteration of the solver
@@ -102,6 +109,7 @@ namespace elastic_local_planner
     void calcFeasibilityCost(const Eigen::MatrixXd &q, double &cost,
                              Eigen::MatrixXd &gradient);
     void calcDistanceCostRebound(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient, int iter_num, double smoothness_cost);
+    void calcFootprintClearanceCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void calcTraversabilityCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void calcFitnessCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void check_collision_and_rebound();

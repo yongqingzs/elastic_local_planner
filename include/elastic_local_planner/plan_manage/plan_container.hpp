@@ -19,6 +19,9 @@ struct PlanParameters
   bool search_3d{false};
   int optimization_iterations{200};
   double traversability_cost_weight{0.0};
+  double footprint_length{0.0};
+  double footprint_width{0.0};
+  double footprint_clearance{0.08};
 };
 
 struct GlobalTrajData
