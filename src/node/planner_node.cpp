@@ -566,6 +566,8 @@ private:
     event_recovery_origin_.reset();
     event_deviation_since_.reset();
     adapted_path_.reset();
+    last_lateral_side_ = 0;
+    last_lateral_side_time_.reset();
     global_reference_ = {};
     event_reference_ = {};
     planner_->resetTrajectories();
@@ -584,6 +586,8 @@ private:
     previous_observation_.reset();
     map_->reset();
     planner_->resetTrajectories();
+    last_lateral_side_ = 0;
+    last_lateral_side_time_.reset();
     event_deviation_since_.reset();
     resetBlockage();
     publishStop(reason);
@@ -1375,6 +1379,8 @@ private:
     auto &reference = leased_path ? event_reference_ : global_reference_;
     if (active_path != adapted_path_)
     {
+      last_lateral_side_ = 0;
+      last_lateral_side_time_.reset();
       if (!reference.update(active_path ? *active_path : Path{}, odom.world_frame) &&
           active_path && !active_path->poses.empty())
       {
@@ -1389,6 +1395,8 @@ private:
                                          max_vertical_distance_);
     if (!target)
     {
+      last_lateral_side_ = 0;
+      last_lateral_side_time_.reset();
       resetBlockage();
       setState(NavigationState::IDLE);
       stop_reason = "no_reference";
@@ -1610,6 +1618,9 @@ private:
         // Keep the original forward lookahead and try both sides of the route.
         // A free target cell alone says nothing about the approaching footprint.
         const Vec3 lateral = Vec3(-goal.y(), goal.x(), 0.0).normalized();
+        const double preferred_sign = (last_lateral_side_ != 0 && last_lateral_side_time_ &&
+                                       fresh(*last_lateral_side_time_, tick, 2.0)) ?
+            static_cast<double>(last_lateral_side_) : -1.0;
         const double resolution = map_->getResolution();
         const double offset_step = std::max(2.5 * resolution, 0.20);
         const double usable_radius_squared = usable_radius_ * usable_radius_;
@@ -1622,7 +1633,8 @@ private:
         };
         for (double offset = offset_step; offset < max_offset && Clock::now() < candidate_deadline;
             offset += offset_step)
-          if (tryLateralGoal(goal - offset * lateral) || tryLateralGoal(goal + offset * lateral))
+          if (tryLateralGoal(goal + preferred_sign * offset * lateral) ||
+              tryLateralGoal(goal - preferred_sign * offset * lateral))
             break;
       }
       if (output.poses.empty() && allow_short_approach)
@@ -1705,10 +1717,28 @@ private:
                            candidates, unreasonable_candidates, collision_candidates, distance,
                            obstacles.size(), std::chrono::duration<double, std::milli>(finished - tick).count());
     }
-    if (output.poses.size() >= 2 && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID &&
-        !reused && !short_approach)
-      committed_path_ = CommittedPath{output, active_path, world_from_planning, tick, odom.world_frame,
-                                      leased_path ? event_path_.session() : std::string{}, !intermediate};
+    if (output.poses.size() >= 2 && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID && !short_approach)
+    {
+      if (!reused)
+        committed_path_ = CommittedPath{output, active_path, world_from_planning, tick, odom.world_frame,
+                                        leased_path ? event_path_.session() : std::string{}, !intermediate};
+      if (goal.squaredNorm() > 1e-6)
+      {
+        const Vec3 lateral = Vec3(-goal.y(), goal.x(), 0.0).normalized();
+        double max_signed_offset = 0.0;
+        for (const auto &pose : output.poses)
+        {
+          const double offset = lateral.dot(positionOf(pose.pose.position));
+          if (std::abs(offset) > std::abs(max_signed_offset))
+            max_signed_offset = offset;
+        }
+        if (std::abs(max_signed_offset) > 0.15)
+        {
+          last_lateral_side_ = max_signed_offset > 0.0 ? 1 : -1;
+          last_lateral_side_time_ = tick;
+        }
+      }
+    }
     else if (short_approach)
       committed_path_.reset();
     RCLCPP_DEBUG(get_logger(), "Planning cycle %.3f ms (%zu poses), retained=%d, terminal approach=%d",
@@ -1770,6 +1800,8 @@ private:
   double planning_budget_, path_reuse_timeout_;
   bool terminal_approach_fallback_;
   std::optional<CommittedPath> committed_path_;
+  int last_lateral_side_ = 0;
+  std::optional<Clock::time_point> last_lateral_side_time_;
   std::optional<Clock::time_point> last_replan_time_;
   TerrainFilter terrain_filter_;
   double traversability_cost_weight_;
