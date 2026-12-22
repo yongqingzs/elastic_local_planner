@@ -753,12 +753,16 @@ private:
       }
 
     std::vector<Vec3> occupied;
+    std::unordered_set<XYCell, XYCellHash> expanded_cells;
     for (const auto &obstacle : obstacles)
     {
       const Vec3 world = world_from_planning * obstacle.position;
       if ((world - previous.origin).squaredNorm() >= observed_range * observed_range)
         continue;
-      const auto [x, y] = xyCell(world.x(), world.y(), obstacle_cell_size);
+      const auto cell = xyCell(world.x(), world.y(), obstacle_cell_size);
+      if (!expanded_cells.insert(cell).second)
+        continue;
+      const auto [x, y] = cell;
       bool seen = false;
       for (int dx = -1; dx <= 1 && !seen; ++dx)
         for (int dy = -1; dy <= 1 && !seen; ++dy)
@@ -1495,8 +1499,16 @@ private:
     publishCrop(obstacles, header, odom.world_from_body.inverse() * world_from_planning);
     std::vector<Vec3> occupied;
     occupied.reserve(obstacles.size());
+    std::unordered_set<XYCell, XYCellHash> occupied_cells;
     for (const auto &obstacle : obstacles)
-      occupied.emplace_back(obstacle.position.x(), obstacle.position.y(), 0.0);
+    {
+      const Vec3 point(obstacle.position.x(), obstacle.position.y(), 0.0);
+      if (!map_->isInMap(point))
+        continue;
+      const auto index = map_->positionToIndex(point);
+      if (occupied_cells.emplace(index.x(), index.y()).second)
+        occupied.push_back(point);
+    }
     map_->reset();
     map_->insertPointCloud(occupied);
     const bool current_motion_free = isCurrentMotionFree(odom, planning_from_world);
