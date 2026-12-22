@@ -332,10 +332,15 @@ class TestPlannerNode(unittest.TestCase):
         self.assertAlmostEqual(around_box.poses[-1].pose.position.x, 3.0, places=4)
 
         # A nearly lateral path can clear the voxel at its tangent while the
-        # robot's current rear corner overlaps it.
+        # robot's current rear corner overlaps it. Expect a short escape away from it.
         side_route = self.make_path([(10.0, 0.0), (14.5, -4.0)])
-        rear_corner = obstacle_cluster(-0.49, -0.20)
-        self.wait_for_path(rear_corner, side_route, stopped, min_delay=0.25)
+        corner_x, corner_y = -0.49, -0.20
+        rear_corner = obstacle_cluster(corner_x, corner_y)
+        escape = self.wait_for_path(rear_corner, side_route, moving, min_delay=0.25)
+        endpoint = escape.poses[-1].pose.position
+        self.assertLess(math.hypot(endpoint.x, endpoint.y), 0.5)
+        self.assertLess(endpoint.x * corner_x + endpoint.y * corner_y, 0.0)
+        self.wait_for_path(obstacle_cluster(-0.35, 0.0), side_route, stopped, min_delay=0.25)
 
         # A clear forward path cannot immediately undo motion toward a rear obstacle.
         rear_obstacle = obstacle_cluster(-0.7, 0.0)
@@ -379,6 +384,17 @@ class TestPlannerNode(unittest.TestCase):
         while time.monotonic() < deadline:
             rclpy.spin_once(self.node, timeout_sec=0.02)
         self.assertNotIn(empty_path.header.stamp, [preview.stamp for preview in self.turn_previews])
+
+    def test_inputs_escape_stationary_corner_graze(self):
+        route = self.make_path([(10.0, 0.0), (10.0, 4.0)])
+        x, y = 0.49, 0.22
+        path = self.wait_for_path(obstacle_cluster(x, y), route,
+                                  lambda path: len(path.poses) >= 2, min_delay=0.2)
+        endpoint = path.poses[-1].pose.position
+        self.assertLess(endpoint.x * x + endpoint.y * y, 0.0)
+        # Clear the grazed obstacle so the shared planner node returns to normal forward planning.
+        self.wait_for_path([], route, lambda path: len(path.poses) > 2 and
+                           abs(path.poses[-1].pose.position.x - 3.0) < 0.05)
 
     def test_inputs_retain_only_clear_path_remainder(self):
         route = self.make_path([(10.0, 0.0), (10.0, 5.0)])

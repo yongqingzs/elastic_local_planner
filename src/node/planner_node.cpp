@@ -6,10 +6,12 @@
 #include <cstdlib>
 #include <deque>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -1269,6 +1271,86 @@ private:
     return info;
   }
 
+  Path planClearanceEscape(const Header &header, const Vec3 &goal,
+                           const FootprintHit &initial_hit) const
+  {
+    const double hit_distance = initial_hit.obstacle_point.norm();
+    Eigen::Vector2d away = Eigen::Vector2d::UnitX();
+    if (hit_distance > 1e-6)
+      away = -initial_hit.obstacle_point / hit_distance;
+    const double angle = std::acos(-1.0) / 6.0;
+    const Eigen::Vector2d directions[] = {
+      away, Eigen::Rotation2Dd(angle) * away, Eigen::Rotation2Dd(-angle) * away,
+      Eigen::Rotation2Dd(2.0 * angle) * away, Eigen::Rotation2Dd(-2.0 * angle) * away,
+      {1.0, 0.0}, {-1.0, 0.0}, {0.0, 1.0}, {0.0, -1.0}
+    };
+    const double step = std::min(map_->getResolution() * 0.5, 0.05);
+    const auto clearanceAlong = [&](const Eigen::Vector2d &direction, double distance)
+        -> std::optional<double> {
+      double clearance = initial_hit.clearance;
+      const auto steps = static_cast<std::size_t>(std::ceil(distance / step));
+      for (std::size_t i = 1; i <= steps; ++i)
+      {
+        const Eigen::Vector2d center = (distance * (static_cast<double>(i) / steps)) * direction;
+        if (center.norm() >= usable_radius_ ||
+            map_->getInflateOccupancy({center.x(), center.y(), 0.0}) != 0)
+          return std::nullopt;
+        const auto hit = map_->findFootprintObstacle(center, 0.0, footprint_length_, footprint_width_);
+        if (!hit && !map_->isFootprintFree(center, 0.0, footprint_length_, footprint_width_))
+          return std::nullopt;
+        const double sample_clearance = hit ? hit->clearance : std::numeric_limits<double>::infinity();
+        if (sample_clearance < clearance - 1e-6)
+          return std::nullopt;
+        clearance = sample_clearance;
+      }
+      return clearance;
+    };
+
+    const double goal_norm = goal.norm();
+    Eigen::Vector2d goal_dir = Eigen::Vector2d::Zero();
+    if (goal_norm > 1e-6)
+      goal_dir = goal.head<2>() / goal_norm;
+    std::optional<std::tuple<bool, double, double>> best_score;
+    Eigen::Vector2d best_direction = Eigen::Vector2d::Zero();
+    for (const auto &direction : directions)
+      for (const double distance : {0.15, 0.25, 0.35, 0.45})
+      {
+        const auto clearance = clearanceAlong(direction, distance);
+        if (!clearance || *clearance < initial_hit.clearance + 0.02)
+          continue;
+        const auto score = std::make_tuple(std::isinf(*clearance), -distance, direction.dot(goal_dir));
+        if (!best_score || score > *best_score)
+        {
+          best_score = score;
+          best_direction = direction;
+        }
+      }
+
+    Path output;
+    output.header = header;
+    if (!best_score)
+      return output;
+    const bool fully_free = std::get<0>(*best_score);
+    const double distance = -std::get<1>(*best_score);
+    const double yaw = std::atan2(best_direction.y(), best_direction.x());
+    const auto steps = static_cast<std::size_t>(std::ceil(distance / path_spacing_));
+    for (std::size_t i = 0; i <= steps; ++i)
+    {
+      const Eigen::Vector2d point = (distance * (static_cast<double>(i) / steps)) * best_direction;
+      auto &pose = output.poses.emplace_back();
+      pose.header = header;
+      pose.pose.position = makePoint(header, {point.x(), point.y(), 0.0}).point;
+      pose.pose.orientation.z = std::sin(yaw / 2);
+      pose.pose.orientation.w = std::cos(yaw / 2);
+    }
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                         "Footprint clearance escape dist=%.2f m hit=(%.3f,%.3f) "
+                         "initial_clearance=%.3f m endpoint=%s",
+                         distance, initial_hit.obstacle_point.x(), initial_hit.obstacle_point.y(),
+                         initial_hit.clearance, fully_free ? "fully_free" : "improved");
+    return output;
+  }
+
   Path followReference(const Header &header, const ReferencePath &reference,
                        const Eigen::Isometry3d &planning_from_world)
   {
@@ -1550,6 +1632,7 @@ private:
     Vec3 published_goal = goal;
     bool reused = false;
     bool short_approach = false;
+    bool escaped = false;
     std::size_t candidates = 0, unreasonable_candidates = 0, collision_candidates = 0;
 
     if (aligning_yaw)
@@ -1684,25 +1767,35 @@ private:
     }
     else
     {
-      stop_reason = start_occupied ? "start_occupied" : "current_motion_blocked";
-      if (start_occupied)
+      constexpr double kMaxEscapePenetration = 0.10;
+      if (!start_occupied && motion.blocked && motion.stationary_only && motion.hit &&
+          motion.hit->clearance >= -kMaxEscapePenetration)
+        output = planClearanceEscape(header, goal, *motion.hit);
+      escaped = !output.poses.empty();
+      if (escaped)
+        published_goal = positionOf(output.poses.back().pose.position);
+      else
       {
-        motion.sweep_step = 0;
-        motion.hit = map_->findFootprintObstacle(Eigen::Vector2d::Zero(), 0.0,
-                                                 footprint_length_, footprint_width_);
-        motion.stationary_only = motion.hit && motion.velocity.norm() < 0.05 &&
-            std::abs(motion.yaw_rate) < 0.1;
+        stop_reason = start_occupied ? "start_occupied" : "current_motion_blocked";
+        if (start_occupied)
+        {
+          motion.sweep_step = 0;
+          motion.hit = map_->findFootprintObstacle(Eigen::Vector2d::Zero(), 0.0,
+                                                   footprint_length_, footprint_width_);
+          motion.stationary_only = motion.hit && motion.velocity.norm() < 0.05 &&
+              std::abs(motion.yaw_rate) < 0.1;
+        }
+        char hit_description[128] = "hit=oob_or_invalid";
+        if (motion.hit)
+          std::snprintf(hit_description, sizeof(hit_description), "hit=(%.3f,%.3f) clearance=%.3f m",
+                        motion.hit->obstacle_point.x(), motion.hit->obstacle_point.y(),
+                        motion.hit->clearance);
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "Footprint blockage reason=%s stationary_only=%s step=%d "
+                             "vel=(%.3f,%.3f) wz=%.3f %s",
+                             stop_reason, motion.stationary_only ? "true" : "false", motion.sweep_step,
+                             motion.velocity.x(), motion.velocity.y(), motion.yaw_rate, hit_description);
       }
-      char hit_description[128] = "hit=oob_or_invalid";
-      if (motion.hit)
-        std::snprintf(hit_description, sizeof(hit_description), "hit=(%.3f,%.3f) clearance=%.3f m",
-                      motion.hit->obstacle_point.x(), motion.hit->obstacle_point.y(),
-                      motion.hit->clearance);
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                           "Footprint blockage reason=%s stationary_only=%s step=%d "
-                           "vel=(%.3f,%.3f) wz=%.3f %s",
-                           stop_reason, motion.stationary_only ? "true" : "false", motion.sweep_step,
-                           motion.velocity.x(), motion.velocity.y(), motion.yaw_rate, hit_description);
     }
 
     auto world_header = header;
@@ -1760,7 +1853,8 @@ private:
                            candidates, unreasonable_candidates, collision_candidates, distance,
                            obstacles.size(), std::chrono::duration<double, std::milli>(finished - tick).count());
     }
-    if (output.poses.size() >= 2 && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID && !short_approach)
+    if (output.poses.size() >= 2 && obstacle_policy_ == Configure::Request::OBSTACLE_AVOID &&
+        !short_approach && !escaped)
     {
       if (!reused)
         committed_path_ = CommittedPath{output, active_path, world_from_planning, tick, odom.world_frame,
