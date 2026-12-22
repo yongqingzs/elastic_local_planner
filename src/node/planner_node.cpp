@@ -1611,10 +1611,18 @@ private:
         // A free target cell alone says nothing about the approaching footprint.
         const Vec3 lateral = Vec3(-goal.y(), goal.x(), 0.0).normalized();
         const double resolution = map_->getResolution();
-        const double max_offset = std::sqrt(usable_radius_ * usable_radius_ - goal.squaredNorm());
-        for (double offset = resolution; offset < max_offset && Clock::now() < candidate_deadline;
-            offset += resolution)
-          if (tryGoal(goal - offset * lateral) || tryGoal(goal + offset * lateral))
+        const double offset_step = std::max(2.5 * resolution, 0.20);
+        const double usable_radius_squared = usable_radius_ * usable_radius_;
+        const double max_offset = std::sqrt(usable_radius_squared - goal.squaredNorm());
+        const auto tryLateralGoal = [&](const Vec3 &candidate) {
+          const double yaw = std::atan2(candidate.y(), candidate.x());
+          return candidate.squaredNorm() < usable_radius_squared &&
+              map_->isFootprintFree(candidate.head<2>(), yaw, footprint_length_, footprint_width_) &&
+              Clock::now() < candidate_deadline && tryGoal(candidate);
+        };
+        for (double offset = offset_step; offset < max_offset && Clock::now() < candidate_deadline;
+            offset += offset_step)
+          if (tryLateralGoal(goal - offset * lateral) || tryLateralGoal(goal + offset * lateral))
             break;
       }
       if (output.poses.empty() && allow_short_approach)
