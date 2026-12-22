@@ -37,6 +37,7 @@ LocalGridMap::LocalGridMap(const GridMapParameters &parameters)
     total *= dimensions_[axis];
   }
   inflation_counts_.resize(total, 0);
+  occupied_grid_.resize(total, 0);
   soft_costs_.resize(total, 0.0);
 
   const double radius_cells = p.robot_radius / p.resolution;
@@ -96,7 +97,7 @@ Eigen::Vector3i LocalGridMap::indexFromAddress(std::size_t cell) const
 
 int LocalGridMap::getOccupancy(const Eigen::Vector3d &position) const
 {
-  return isInMap(position) ? static_cast<int>(occupied_.count(address(positionToIndex(position)))) : -1;
+  return isInMap(position) ? occupied_grid_[address(positionToIndex(position))] != 0 : -1;
 }
 
 int LocalGridMap::getInflateOccupancy(const Eigen::Vector3d &position) const
@@ -175,6 +176,7 @@ void LocalGridMap::setOccupied(const Eigen::Vector3i &index, bool occupied)
   const bool changed = occupied ? occupied_.insert(cell).second : occupied_.erase(cell) != 0;
   if (!changed)
     return;
+  occupied_grid_[cell] = occupied;
 
   for (const auto &offset : inflation_offsets_)
   {
@@ -218,7 +220,7 @@ void LocalGridMap::insertPointCloud(const std::vector<Eigen::Vector3d> &points,
     while (ray.step(voxel))
     {
       const auto cell = address(voxel);
-      if (occupied_.count(cell))
+      if (occupied_grid_[cell] != 0)
         misses.insert(cell);
     }
   }
@@ -233,6 +235,7 @@ void LocalGridMap::insertPointCloud(const std::vector<Eigen::Vector3d> &points,
 void LocalGridMap::reset()
 {
   occupied_.clear();
+  std::fill(occupied_grid_.begin(), occupied_grid_.end(), 0);
   std::fill(inflation_counts_.begin(), inflation_counts_.end(), 0);
   std::fill(soft_costs_.begin(), soft_costs_.end(), 0.0);
 }
@@ -257,8 +260,8 @@ double LocalGridMap::getSignedDistance(const Eigen::Vector3d &position) const
     return std::sqrt(best);
   }
 
-  for (std::size_t cell = 0; cell < inflation_counts_.size(); ++cell)
-    if (!occupied_.count(cell))
+  for (std::size_t cell = 0; cell < occupied_grid_.size(); ++cell)
+    if (occupied_grid_[cell] == 0)
       best = std::min(best, squared_distance(cell));
   return -std::sqrt(best);
 }
@@ -345,7 +348,7 @@ std::optional<FootprintHit> LocalGridMap::findFootprintObstacle(
     for (int y = std::max(0, first.y() - 1); y <= std::min(last.y() + 1, dimensions_.y() - 1); ++y)
     {
       const Eigen::Vector3i index(x, y, first.z());
-      if (!occupied_.count(address(index)))
+      if (occupied_grid_[address(index)] == 0)
         continue;
 
       const Eigen::Vector2d voxel_lower =

@@ -127,6 +127,7 @@ class TestPlannerNode(unittest.TestCase):
         self.allow_motion = True
         self.forward_velocity = 0.0
         self.forward_offset = 0.0
+        self.lateral_offset = 0.0
         self.paths = deque(maxlen=32)
         self.turn_previews = deque(maxlen=32)
         self.goals = deque(maxlen=32)
@@ -160,7 +161,7 @@ class TestPlannerNode(unittest.TestCase):
         odom.header.stamp = stamp
         odom.header.frame_id = 'odom'
         odom.child_frame_id = 'horizon'
-        odom.pose.pose.position.x = 10.0
+        odom.pose.pose.position.x = 10.0 + self.lateral_offset
         odom.pose.pose.position.y = 4.0 if at_goal else self.forward_offset
         odom.pose.pose.orientation.z = math.sqrt(0.5)
         odom.pose.pose.orientation.w = math.sqrt(0.5)
@@ -403,6 +404,7 @@ class TestPlannerNode(unittest.TestCase):
                            abs(path.poses[-1].pose.position.x - 3.0) < 0.05)
 
     def test_inputs_progress_fallback_around_pillar(self):
+        self.wait_for_path([], self.make_path([]), lambda path: not path.poses, min_delay=0.2)
         route = self.make_path([(10.0, 0.0), (10.0, 2.8)])
         # The pillar occupies the full goal's inflated cell and both short approach goals.
         pillar = [(1.12 + 0.08 * ix, -0.88 + 0.08 * iy, 0.0, 0.05)
@@ -427,6 +429,24 @@ class TestPlannerNode(unittest.TestCase):
         self.assertGreater(remainder.header.stamp.sec * 10**9 + remainder.header.stamp.nanosec,
                            initial.header.stamp.sec * 10**9 + initial.header.stamp.nanosec)
         self.wait_for_path(obstacle_cluster(0.4, 0.0), None, lambda path: not path.poses)
+
+    def test_inputs_retain_clear_remainder_after_failed_replan_until_timeout(self):
+        self.wait_for_path([], self.make_path([]), lambda path: not path.poses, min_delay=0.2)
+        route = self.make_path([(10.0, 0.0), (10.0, -0.68)])
+        self.wait_for_path([], route, lambda path: len(path.poses) > 2 and
+                           abs(path.poses[-1].pose.position.x + 0.68) < 0.001)
+
+        # The front wall blocks pull-out. The rear obstacles block the inflated goal
+        # cell but clear the footprint along the old path, now offset in the body frame.
+        self.lateral_offset = 0.042
+        obstacles = [(0.65, 0.08 * i, 0.0, 0.05) for i in range(-12, 13)]
+        obstacles += obstacle_cluster(-0.62, 0.29) + obstacle_cluster(-0.70, 0.29)
+        remainder = self.wait_for_path(obstacles, route, lambda path: len(path.poses) > 2 and
+                                       abs(path.poses[-1].pose.position.y - 0.042) < 0.001,
+                                       min_delay=0.2)
+        self.assertAlmostEqual(remainder.poses[-1].pose.position.x, -0.68, places=4)
+        self.wait_for_path(obstacles, route, lambda path: not path.poses, min_delay=0.45)
+        self.wait_for_path([], self.make_path([]), lambda path: not path.poses, min_delay=0.2)
 
     def test_inputs_turnaround_without_rear_obstacle(self):
         empty_route = self.make_path([])

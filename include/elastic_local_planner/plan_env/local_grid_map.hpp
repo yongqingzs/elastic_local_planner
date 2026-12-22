@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <unordered_set>
@@ -104,6 +105,7 @@ private:
   Eigen::Vector3i dimensions_;
   std::vector<Eigen::Vector3i> inflation_offsets_;
   std::vector<std::size_t> inflation_counts_;
+  std::vector<std::uint8_t> occupied_grid_;
   std::vector<double> soft_costs_;
   std::unordered_set<std::size_t> occupied_;
 };

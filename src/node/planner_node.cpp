@@ -1227,13 +1227,12 @@ private:
   }
 
   Path remainingPath(const Header &header, const Eigen::Isometry3d &planning_from_world,
-                     Clock::time_point tick, const Path::ConstSharedPtr &reference, bool leased,
-                     bool terminal) const
+                     const Path::ConstSharedPtr &reference, bool leased, bool terminal) const
   {
     Path remaining;
     remaining.header = header;
     if (!committed_path_ || path_reuse_timeout_ == 0 ||
-        !fresh(committed_path_->created, tick, path_reuse_timeout_) ||
+        !fresh(committed_path_->created, Clock::now(), path_reuse_timeout_) ||
         committed_path_->world_frame != adapted_frame_ || committed_path_->terminal != terminal)
       return remaining;
     const auto &previous = *committed_path_;
@@ -1290,7 +1289,7 @@ private:
     for (std::size_t i = edge; i < points.size(); ++i)
       if (i > edge || (points[i] - projected).squaredNorm() > 1e-12)
         append(points[i], previous.path.poses[i].pose.orientation);
-    if (!isSampledPathFree(remaining))
+    if (!isSampledPathFree(remaining) || !fresh(previous.created, Clock::now(), path_reuse_timeout_))
       remaining.poses.clear();
     return remaining;
   }
@@ -1731,11 +1730,14 @@ private:
                 obstacle.position.x() >= -footprint_length_ / 2.0 - 2.0 * map_->getResolution() &&
                 std::abs(obstacle.position.y()) <= footprint_width_ / 2.0 + 2.0 * map_->getResolution();
           });
+      const auto retainRemainingPath = [&] {
+        output = remainingPath(header, planning_from_world, active_path, bool(leased_path), !intermediate);
+        reused = !output.poses.empty();
+        if (reused)
+          published_goal = positionOf(output.poses.back().pose.position);
+      };
       if (!rear_obstacle)
-        output = remainingPath(header, planning_from_world, tick, active_path, bool(leased_path), !intermediate);
-      reused = !output.poses.empty();
-      if (reused)
-        published_goal = positionOf(output.poses.back().pose.position);
+        retainRemainingPath();
       const double cost_threshold = terrain_filter_.cost_traversity_thresh;
       const double cost_range = cost_threshold - terrain_filter_.obstacle_height_thresh;
       if (!reused && traversability_cost_weight_ > 0.0 && cost_range > 0.0)
@@ -1841,6 +1843,10 @@ private:
           }
         }
       }
+      // A rear obstacle prioritizes replanning, but a still-clear remainder can bridge a failed solve.
+      if (output.poses.empty() && rear_obstacle && !stop_reason &&
+          obstacle_policy_ == Configure::Request::OBSTACLE_AVOID)
+        retainRemainingPath();
       if (output.poses.empty() && allow_progress_fallback && Clock::now() < deadline)
       {
         output = planProgressFallback(header, goal, preferred_sign, deadline);

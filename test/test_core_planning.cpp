@@ -397,6 +397,37 @@ TEST_F(CorePlanning, FootprintReportsMostPenetratingVoxel)
   EXPECT_LE(hit->clearance, 0.0);
 }
 
+TEST_F(CorePlanning, FootprintOccupancyTracksRayClearingAndReset)
+{
+  const Vec3 ground(0.05, 0.05, 0.0);
+  const Vec3 farther(1.15, 0.05, 0.0);
+  const Eigen::Vector2d center = Eigen::Vector2d::Zero();
+  map->insertPointCloud({obstacle});
+  EXPECT_EQ(map->getOccupancy(ground), 0);
+  EXPECT_TRUE(map->isFootprintFree(center, 0.0, 1.0, 0.47));
+
+  const Vec3 origin(-1.15, ground.y(), ground.z());
+  map->insertPointCloud({ground, farther}, origin);
+  EXPECT_EQ(map->getOccupancy(ground), 1);
+  EXPECT_FALSE(map->isFootprintFree(center, 0.0, 1.0, 0.47));
+  const auto hit = map->findFootprintObstacle(center, 0.0, 1.0, 0.47);
+  ASSERT_TRUE(hit);
+  EXPECT_TRUE(hit->obstacle_point.isApprox(ground.head<2>()));
+
+  map->insertPointCloud({farther}, origin);
+  EXPECT_EQ(map->getOccupancy(ground), 0);
+  EXPECT_EQ(map->getOccupancy(farther), 1);
+  EXPECT_TRUE(map->isFootprintFree(center, 0.0, 1.0, 0.47));
+  EXPECT_FALSE(map->findFootprintObstacle(center, 0.0, 1.0, 0.47));
+
+  map->insertPointCloud({ground});
+  map->reset();
+  map->insertPointCloud({farther});
+  EXPECT_EQ(map->getOccupancy(ground), 0);
+  EXPECT_TRUE(map->isFootprintFree(center, 0.0, 1.0, 0.47));
+  EXPECT_FALSE(map->findFootprintObstacle(center, 0.0, 1.0, 0.47));
+}
+
 TEST_F(CorePlanning, RaycastClearsOldHitsAndPreservesCurrentEndpoints)
 {
   struct PointXYZ { float x, y, z; };
